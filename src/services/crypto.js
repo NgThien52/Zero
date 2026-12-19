@@ -205,6 +205,45 @@ export async function decryptFileFromBase64(key, base64Data) {
 }
 
 /**
+ * Generate a random 256-bit AES-GCM Data Encryption Key (DEK).
+ */
+export async function generateDEK() {
+  return crypto.subtle.generateKey(
+    { name: 'AES-GCM', length: 256 },
+    true,
+    ['encrypt', 'decrypt']
+  );
+}
+
+/**
+ * Wrap (encrypt) a DEK using a Key Encryption Key (KEK) derived from password/PIN.
+ */
+export async function wrapDEK(kek, dek) {
+  const rawDek = await crypto.subtle.exportKey('raw', dek);
+  const { iv, ciphertext } = await encryptBytes(kek, rawDek);
+  return {
+    iv: arrayBufferToBase64(iv),
+    data: arrayBufferToBase64(ciphertext)
+  };
+}
+
+/**
+ * Unwrap (decrypt) a DEK using a KEK derived from password/PIN.
+ */
+export async function unwrapDEK(kek, wrapped) {
+  const iv = new Uint8Array(base64ToArrayBuffer(wrapped.iv));
+  const ciphertext = base64ToArrayBuffer(wrapped.data);
+  const rawDek = await decryptBytes(kek, iv, ciphertext);
+  return crypto.subtle.importKey(
+    'raw',
+    rawDek,
+    { name: 'AES-GCM', length: 256 },
+    true,
+    ['encrypt', 'decrypt']
+  );
+}
+
+/**
  * Generate a strong random password.
  */
 export function generateStrongPassword(length = 16) {

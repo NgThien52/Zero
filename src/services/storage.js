@@ -145,7 +145,7 @@ export async function writeMeta(meta) {
       localStorage.setItem(META_FILE, json);
     }
   } catch (err) {
-    throw new Error(`Không thể lưu thông tin két (${META_FILE}): ${formatError(err)}`);
+    throw new Error(`Không thể lưu thông tin Zero (${META_FILE}): ${formatError(err)}`);
   }
 }
 
@@ -166,7 +166,7 @@ export async function saveVaultData(key, vaultObj) {
       localStorage.setItem(DATA_FILE, json);
     }
   } catch (err) {
-    throw new Error(`Không thể lưu danh sách dữ liệu két (${DATA_FILE}): ${formatError(err)}`);
+    throw new Error(`Không thể lưu danh sách dữ liệu Zero (${DATA_FILE}): ${formatError(err)}`);
   }
 }
 
@@ -184,7 +184,7 @@ export async function loadVaultData(key) {
       raw = localStorage.getItem(DATA_FILE);
     }
   } catch (err) {
-    throw new Error(`Không thể đọc dữ liệu két (${DATA_FILE}): ${formatError(err)}`);
+    throw new Error(`Không thể đọc dữ liệu Zero (${DATA_FILE}): ${formatError(err)}`);
   }
   if (!raw) return null;
   const payload = JSON.parse(raw);
@@ -377,7 +377,7 @@ export async function exportFullVault(vaultObj) {
 
   const jsonStr = JSON.stringify(bundle);
   const encoder = new TextEncoder();
-  const fileName = `ketsat-backup-${new Date().toISOString().slice(0, 10)}.vault`;
+  const fileName = `zero-backup-${new Date().toISOString().slice(0, 10)}.vault`;
   return exportFileToDownloads(fileName, encoder.encode(jsonStr).buffer, 'application/json');
 }
 

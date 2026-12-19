@@ -1,10 +1,20 @@
 import { App as CapApp } from '@capacitor/app';
+import { Capacitor } from '@capacitor/core';
+import {
+  authenticateWithBiometric,
+  clearBiometricSecret,
+  isBiometricAvailable,
+  saveBiometricSecret
+} from './services/biometric.js';
 import {
   arrayBufferToBase64,
   base64ToArrayBuffer,
   deriveKey,
+  generateDEK,
   generateSalt,
-  generateStrongPassword
+  generateStrongPassword,
+  unwrapDEK,
+  wrapDEK
 } from './services/crypto.js';
 import {
   deleteEncryptedFile,
@@ -23,7 +33,6 @@ import {
 const AUTO_LOCK_MS = 2 * 60 * 1000; // 2 minutes
 const CLIPBOARD_CLEAR_MS = 30 * 1000; // 30 seconds
 
-// Fallback MIME map by file extension when Android returns empty file.type
 const MEDIA_EXT_MIME = {
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
@@ -44,9 +53,6 @@ function getExtension(filename = '') {
   return idx >= 0 ? filename.slice(idx).toLowerCase() : '';
 }
 
-/**
- * Resolve MIME type (with Android extension fallback) and target vault category ('media' | 'docs').
- */
 function resolveFileInfo(file, requestedCategory) {
   const ext = getExtension(file.name);
   const extMime = MEDIA_EXT_MIME[ext] || '';
@@ -67,9 +73,6 @@ function resolveFileInfo(file, requestedCategory) {
   return { mime, category };
 }
 
-/**
- * Read a File object as ArrayBuffer safely across all Android WebView versions.
- */
 function readFileAsArrayBuffer(file) {
   if (typeof file.arrayBuffer === 'function') {
     return file.arrayBuffer();
@@ -82,9 +85,40 @@ function readFileAsArrayBuffer(file) {
   });
 }
 
+function validateSecret(secret, lockType) {
+  if (lockType === 'pin') {
+    if (!/^\d{4,6}$/.test(secret)) {
+      return 'Mã PIN phải gồm 4 đến 6 chữ số.';
+    }
+    return null;
+  }
+  if (!secret || secret.length < 6) {
+    return 'Mật khẩu phải có ít nhất 6 ký tự.';
+  }
+  return null;
+}
+
+/**
+ * Exit app completely on native Android/iOS; lock/blank fallback on web.
+ */
+function exitAppImmediately() {
+  try {
+    if (Capacitor.isNativePlatform()) {
+      CapApp.exitApp();
+      return;
+    }
+  } catch {
+    // Fallback below
+  }
+  window.close();
+}
+
 const state = {
   unlocked: false,
   key: null,
+  isLegacyKey: false,
+  currentSecret: null,
+  meta: null,
   activeTab: 'passwords',
   vault: {
     passwords: [],
@@ -95,6 +129,9 @@ const state = {
   inactivityTimer: null,
   clipboardTimer: null,
   pickingFile: false,
+  biometricAutoTriggered: false,
+  setupLockType: 'password',
+  settingsLockType: 'password',
   modal: null,
   toastMsg: '',
   toastTimer: null
@@ -136,9 +173,12 @@ function renderToast() {
 function lockVault(reason = '') {
   state.unlocked = false;
   state.key = null;
+  state.isLegacyKey = false;
+  state.currentSecret = null;
   state.vault = { passwords: [], notes: [], media: [], docs: [] };
   state.modal = null;
   state.pickingFile = false;
+  state.biometricAutoTriggered = false;
   clearTimeout(state.inactivityTimer);
   render();
   if (reason) showToast(reason);
@@ -152,12 +192,10 @@ function resetInactivityTimer() {
   }, AUTO_LOCK_MS);
 }
 
-// Track user activity
 ['click', 'keydown', 'touchstart', 'scroll'].forEach((evt) => {
   window.addEventListener(evt, resetInactivityTimer, { passive: true });
 });
 
-// Clear pickingFile flag if user cancels the native file picker and returns to app
 window.addEventListener('focus', () => {
   if (state.pickingFile) {
     setTimeout(() => {
@@ -166,7 +204,6 @@ window.addEventListener('focus', () => {
   }
 });
 
-// Auto-lock when leaving to home screen / background (skip while native file picker is open)
 document.addEventListener('visibilitychange', () => {
   if (document.hidden && state.unlocked && !state.pickingFile) {
     lockVault('Đã tự động khóa khi thoát ra màn hình chính.');
@@ -216,32 +253,112 @@ async function copyWithAutoClear(text) {
 
 async function persistVault() {
   if (!state.key) {
-    throw new Error('Két sắt đang bị khóa (thiếu khóa mã hóa).');
+    throw new Error('Zero đang bị khóa (thiếu khóa mã hóa).');
   }
   await saveVaultData(state.key, state.vault);
 }
 
+/**
+ * Unlock vault with a password/PIN secret against meta.
+ */
+async function unlockWithSecret(secret, meta) {
+  const salt = new Uint8Array(base64ToArrayBuffer(meta.salt));
+  const kek = await deriveKey(secret, salt);
+
+  let dek = kek;
+  let isLegacyKey = true;
+  if (meta.wrappedDek) {
+    dek = await unwrapDEK(kek, meta.wrappedDek);
+    isLegacyKey = false;
+  }
+
+  const loaded = await loadVaultData(dek);
+  state.key = dek;
+  state.isLegacyKey = isLegacyKey;
+  state.currentSecret = secret;
+  state.meta = meta;
+  state.settingsLockType = meta.lockType || 'password';
+  state.vault = {
+    passwords: loaded?.passwords || [],
+    notes: loaded?.notes || [],
+    media: loaded?.media || [],
+    docs: loaded?.docs || []
+  };
+  state.unlocked = true;
+  resetInactivityTimer();
+  render();
+}
+
+async function triggerBiometricUnlock(meta) {
+  const autoExit = meta.autoExitOnFail !== false;
+  try {
+    const secret = await authenticateWithBiometric();
+    await unlockWithSecret(secret, meta);
+  } catch {
+    if (autoExit) {
+      exitAppImmediately();
+    } else {
+      showToast('Xác thực vân tay thất bại.');
+    }
+  }
+}
+
 async function renderAuthScreen() {
   const meta = await readMeta();
+  state.meta = meta;
   const isSetup = !meta;
+  const lockType = isSetup ? state.setupLockType : (meta.lockType || 'password');
+  const isPin = lockType === 'pin';
+  const biometricEnabled = Boolean(!isSetup && meta.biometricEnabled);
+  const autoExitOnFail = isSetup ? false : (meta.autoExitOnFail !== false);
 
   appEl.innerHTML = `
     <div class="auth-screen">
       <div class="auth-box">
-        <div class="auth-logo">🔐</div>
-        <h1 class="auth-title">Két Sắt Bảo Mật</h1>
+        <div class="auth-logo">⭕</div>
+        <h1 class="auth-title">Zero</h1>
         <p class="auth-desc">
           ${isSetup
-            ? 'Thiết lập Master Password lần đầu. Mọi dữ liệu được mã hóa AES-GCM 256-bit (PBKDF2 600.000 vòng).'
-            : 'Nhập Master Password để mở khóa két sắt.'}
+            ? 'Thiết lập khóa bảo vệ lần đầu. Dữ liệu được mã hóa AES-GCM 256-bit (PBKDF2 600.000 vòng).'
+            : (isPin ? 'Nhập mã PIN (4–6 số) để mở khóa Zero.' : 'Nhập Master Password để mở khóa Zero.')}
         </p>
+
+        ${isSetup ? `
+          <div class="segmented">
+            <button type="button" class="segmented-btn ${!isPin ? 'active' : ''}" data-setup-type="password">Mật khẩu chữ + số</button>
+            <button type="button" class="segmented-btn ${isPin ? 'active' : ''}" data-setup-type="pin">Mã PIN (4–6 số)</button>
+          </div>
+        ` : ''}
+
         <form id="auth-form">
-          <input id="master-pw" class="input" type="password" placeholder="Master Password" required autocomplete="current-password" />
-          ${isSetup ? '<input id="master-pw-confirm" class="input" type="password" placeholder="Nhập lại Master Password" required />' : ''}
+          <input
+            id="master-pw"
+            class="input ${isPin ? 'pin-input' : ''}"
+            type="password"
+            ${isPin ? 'inputmode="numeric" pattern="\\d{4,6}" maxlength="6" placeholder="••••"' : 'placeholder="Master Password"'}
+            required
+            autocomplete="current-password"
+          />
+          ${isSetup ? `
+            <input
+              id="master-pw-confirm"
+              class="input ${isPin ? 'pin-input' : ''}"
+              type="password"
+              ${isPin ? 'inputmode="numeric" pattern="\\d{4,6}" maxlength="6" placeholder="Nhập lại mã PIN"' : 'placeholder="Nhập lại Master Password"'}
+              required
+            />
+          ` : ''}
           <button type="submit" class="btn btn-primary btn-block" id="auth-submit">
-            ${isSetup ? 'Tạo Két Sắt' : 'Mở Khóa'}
+            ${isSetup ? 'Tạo Zero' : 'Mở Khóa'}
           </button>
         </form>
+
+        ${biometricEnabled ? `
+          <button type="button" class="btn btn-block" id="biometric-unlock-btn" style="margin-top: 10px;">
+            👆 Quét vân tay để mở khóa
+          </button>
+        ` : ''}
+
         ${!isSetup ? `
           <div style="margin-top: 14px; text-align: center;">
             <label class="btn btn-sm" style="cursor: pointer;">
@@ -254,33 +371,56 @@ async function renderAuthScreen() {
     </div>
   `;
 
+  if (isSetup) {
+    document.querySelectorAll('[data-setup-type]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.setupLockType = btn.dataset.setupType;
+        renderAuthScreen();
+      });
+    });
+  }
+
   document.getElementById('auth-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     const btn = document.getElementById('auth-submit');
-    const pw = document.getElementById('master-pw').value;
-    if (!pw) return;
+    const secret = document.getElementById('master-pw').value;
+    if (!secret) return;
 
     if (isSetup) {
-      const confirmPw = document.getElementById('master-pw-confirm').value;
-      if (pw.length < 6) {
-        showToast('Master Password phải có ít nhất 6 ký tự.');
+      const confirmSecret = document.getElementById('master-pw-confirm').value;
+      const errMsg = validateSecret(secret, lockType);
+      if (errMsg) {
+        showToast(errMsg);
         return;
       }
-      if (pw !== confirmPw) {
-        showToast('Mật khẩu nhập lại không khớp.');
+      if (secret !== confirmSecret) {
+        showToast('Xác nhận mật khẩu / mã PIN không khớp.');
         return;
       }
       btn.disabled = true;
       btn.textContent = 'Đang khởi tạo...';
       try {
         const salt = generateSalt();
-        const key = await deriveKey(pw, salt);
-        await writeMeta({
+        const kek = await deriveKey(secret, salt);
+        const dek = await generateDEK();
+        const wrappedDek = await wrapDEK(kek, dek);
+
+        const newMeta = {
           salt: arrayBufferToBase64(salt),
           iterations: 600000,
+          lockType,
+          wrappedDek,
+          biometricEnabled: false,
+          autoExitOnFail: true,
           createdAt: new Date().toISOString()
-        });
-        state.key = key;
+        };
+        await writeMeta(newMeta);
+
+        state.meta = newMeta;
+        state.key = dek;
+        state.isLegacyKey = false;
+        state.currentSecret = secret;
+        state.settingsLockType = lockType;
         state.vault = { passwords: [], notes: [], media: [], docs: [] };
         await persistVault();
         state.unlocked = true;
@@ -289,31 +429,27 @@ async function renderAuthScreen() {
       } catch (err) {
         showToast('Lỗi khởi tạo: ' + (err?.message || String(err)), 6000);
         btn.disabled = false;
-        btn.textContent = 'Tạo Két Sắt';
+        btn.textContent = 'Tạo Zero';
       }
     } else {
       btn.disabled = true;
       btn.textContent = 'Đang giải mã...';
       try {
-        const salt = new Uint8Array(base64ToArrayBuffer(meta.salt));
-        const key = await deriveKey(pw, salt);
-        const loaded = await loadVaultData(key);
-        state.key = key;
-        state.vault = {
-          passwords: loaded?.passwords || [],
-          notes: loaded?.notes || [],
-          media: loaded?.media || [],
-          docs: loaded?.docs || []
-        };
-        state.unlocked = true;
-        resetInactivityTimer();
-        render();
+        await unlockWithSecret(secret, meta);
       } catch {
-        showToast('Sai Master Password hoặc dữ liệu bị hỏng.');
+        if (autoExitOnFail) {
+          exitAppImmediately();
+          return;
+        }
+        showToast(isPin ? 'Sai mã PIN.' : 'Sai Master Password.');
         btn.disabled = false;
         btn.textContent = 'Mở Khóa';
       }
     }
+  });
+
+  document.getElementById('biometric-unlock-btn')?.addEventListener('click', () => {
+    triggerBiometricUnlock(meta);
   });
 
   const restoreInput = document.getElementById('auth-restore-input');
@@ -324,12 +460,23 @@ async function renderAuthScreen() {
       try {
         const text = await file.text();
         await importFullVault(text);
-        showToast('Đã khôi phục file .vault! Hãy nhập Master Password.');
+        state.biometricAutoTriggered = false;
+        showToast('Đã khôi phục file .vault! Hãy mở khóa Zero.');
         render();
       } catch (err) {
         showToast('Lỗi khôi phục: ' + (err?.message || String(err)), 6000);
       }
     });
+  }
+
+  // Auto-trigger biometric prompt once when opening the app if enabled
+  if (biometricEnabled && !state.biometricAutoTriggered) {
+    state.biometricAutoTriggered = true;
+    setTimeout(() => {
+      if (!state.unlocked) {
+        triggerBiometricUnlock(meta);
+      }
+    }, 250);
   }
 }
 
@@ -467,7 +614,7 @@ function renderModal() {
               <input class="input" id="pw-pass" style="margin-bottom:0;" placeholder="Mật khẩu" required />
               <button type="button" class="btn btn-sm" id="gen-pw-btn">🎲 Tạo mạnh</button>
             </div>
-            <button type="submit" class="btn btn-primary btn-block">Lưu vào két</button>
+            <button type="submit" class="btn btn-primary btn-block">Lưu vào Zero</button>
           </form>
         </div>
       </div>
@@ -523,15 +670,80 @@ function renderModal() {
             <button class="btn btn-sm" id="close-modal">✕</button>
           </div>
           <p class="card-sub" style="margin-bottom: 14px;">
-            Xuất toàn bộ mật khẩu, ghi chú và các file mã hóa (.enc) thành 1 file <code>.vault</code> duy nhất để dự phòng.
+            Xuất toàn bộ mật khẩu, ghi chú và các file mã hóa (.enc) của Zero thành 1 file <code>.vault</code> duy nhất để dự phòng.
           </p>
           <button class="btn btn-primary btn-block" id="export-vault-btn" style="margin-bottom: 10px;">
-            📤 Xuất toàn bộ két (.vault)
+            📤 Xuất toàn bộ dữ liệu Zero (.vault)
           </button>
           <label class="btn btn-block" style="cursor:pointer;">
             📥 Nhập file .vault dự phòng
             <input type="file" id="import-vault-input" accept=".vault,application/json" style="display:none;" />
           </label>
+        </div>
+      </div>
+    `;
+  }
+  if (state.modal.type === 'settings') {
+    const bioEnabled = Boolean(state.meta?.biometricEnabled);
+    const autoExitEnabled = state.meta?.autoExitOnFail !== false;
+    const isPin = state.settingsLockType === 'pin';
+
+    return `
+      <div class="modal-backdrop">
+        <div class="modal">
+          <div class="modal-header">
+            <strong>⚙️ Cài đặt bảo mật Zero</strong>
+            <button class="btn btn-sm" id="close-modal">✕</button>
+          </div>
+
+          <div class="setting-row">
+            <div>
+              <div class="setting-label">Mở khóa bằng vân tay</div>
+              <div class="setting-desc">Tự động quét vân tay khi mở Zero</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="toggle-biometric" ${bioEnabled ? 'checked' : ''} />
+              <span class="slider"></span>
+            </label>
+          </div>
+
+          <div class="setting-row">
+            <div>
+              <div class="setting-label">Tự thoát ứng dụng khi nhập sai</div>
+              <div class="setting-desc">Đóng hẳn Zero nếu sai mật khẩu, mã PIN hoặc vân tay</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="toggle-auto-exit" ${autoExitEnabled ? 'checked' : ''} />
+              <span class="slider"></span>
+            </label>
+          </div>
+
+          <div style="margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border);">
+            <div class="setting-label" style="margin-bottom: 8px;">Phương thức khóa</div>
+            <div class="segmented">
+              <button type="button" class="segmented-btn ${!isPin ? 'active' : ''}" data-settings-lock="password">Mật khẩu chữ + số</button>
+              <button type="button" class="segmented-btn ${isPin ? 'active' : ''}" data-settings-lock="pin">Mã PIN (4–6 số)</button>
+            </div>
+            <form id="change-lock-form">
+              <input
+                id="new-lock-secret"
+                class="input ${isPin ? 'pin-input' : ''}"
+                type="password"
+                ${isPin ? 'inputmode="numeric" pattern="\\d{4,6}" maxlength="6" placeholder="Nhập mã PIN mới (4–6 số)"' : 'placeholder="Nhập mật khẩu mới (tối thiểu 6 ký tự)"'}
+                required
+              />
+              <input
+                id="confirm-lock-secret"
+                class="input ${isPin ? 'pin-input' : ''}"
+                type="password"
+                ${isPin ? 'inputmode="numeric" pattern="\\d{4,6}" maxlength="6" placeholder="Xác nhận mã PIN mới"' : 'placeholder="Xác nhận mật khẩu mới"'}
+                required
+              />
+              <button type="submit" class="btn btn-primary btn-block" id="save-lock-btn">
+                Lưu phương thức khóa
+              </button>
+            </form>
+          </div>
         </div>
       </div>
     `;
@@ -554,8 +766,9 @@ function render() {
   appEl.innerHTML = `
     <div class="app-shell">
       <header class="header">
-        <div class="header-title">🔐 Két Sắt</div>
+        <div class="header-title">⭕ Zero</div>
         <div class="header-actions">
+          <button class="btn btn-sm" id="settings-btn">⚙️</button>
           <button class="btn btn-sm" id="backup-btn">Sao lưu</button>
           <button class="btn btn-danger btn-sm" id="lock-btn">Khóa</button>
         </div>
@@ -583,9 +796,14 @@ function render() {
 }
 
 function bindEvents() {
-  document.getElementById('lock-btn')?.addEventListener('click', () => lockVault('Đã khóa két sắt.'));
+  document.getElementById('lock-btn')?.addEventListener('click', () => lockVault('Đã khóa Zero.'));
   document.getElementById('backup-btn')?.addEventListener('click', () => {
     state.modal = { type: 'backup' };
+    render();
+  });
+  document.getElementById('settings-btn')?.addEventListener('click', () => {
+    state.settingsLockType = state.meta?.lockType || 'password';
+    state.modal = { type: 'settings' };
     render();
   });
 
@@ -649,7 +867,7 @@ function bindEvents() {
     if (!files.length) return;
 
     if (!state.unlocked || !state.key) {
-      showErrorDetail('Két sắt đã bị khóa', 'Vui lòng mở khóa lại két sắt trước khi nhập tệp.');
+      showErrorDetail('Zero đã bị khóa', 'Vui lòng mở khóa lại Zero trước khi nhập tệp.');
       return;
     }
 
@@ -671,11 +889,9 @@ function bindEvents() {
           throw new Error('Tệp rỗng (0 byte) hoặc không đọc được dữ liệu từ bộ nhớ.');
         }
 
-        // 1. Encrypt, write with recursive: true, and verify file exists on disk
         await saveEncryptedFile(state.key, id, buffer);
         fileSaved = true;
 
-        // 2. Only update vault list after file write & existence verification succeeds
         const entry = {
           id,
           name: file.name || `file-${id.slice(0, 8)}`,
@@ -685,7 +901,6 @@ function bindEvents() {
         };
         state.vault[category].push(entry);
 
-        // 3. Persist updated vault metadata; roll back if persisting fails
         try {
           await persistVault();
         } catch (persistErr) {
@@ -694,7 +909,6 @@ function bindEvents() {
           throw persistErr;
         }
 
-        // 4. Attempt to delete original file on Android if native path is exposed
         if (file.path) {
           await tryDeleteOriginalFile(file.path);
         }
@@ -714,9 +928,9 @@ function bindEvents() {
 
     if (errors.length > 0) {
       const summary = successCount > 0 ? `Đã lưu thành công ${successCount} tệp.\n\nCác tệp bị lỗi:\n` : '';
-      showErrorDetail('Lỗi khi nhập tệp vào két', summary + errors.join('\n'));
+      showErrorDetail('Lỗi khi nhập tệp vào Zero', summary + errors.join('\n'));
     } else if (successCount > 0) {
-      showToast(`Đã mã hóa và lưu thành công ${successCount} tệp vào két!`);
+      showToast(`Đã mã hóa và lưu thành công ${successCount} tệp vào Zero!`);
       render();
     } else {
       render();
@@ -844,11 +1058,11 @@ function bindEvents() {
 
   document.getElementById('export-vault-btn')?.addEventListener('click', async () => {
     try {
-      showToast('Đang xuất toàn bộ két...', 5000);
+      showToast('Đang xuất toàn bộ dữ liệu Zero...', 5000);
       const path = await exportFullVault(state.vault);
-      showToast(`Đã xuất két dự phòng: ${path}`);
+      showToast(`Đã xuất file dự phòng: ${path}`);
     } catch (err) {
-      showErrorDetail('Lỗi xuất két (.vault)', err?.message || String(err));
+      showErrorDetail('Lỗi xuất file (.vault)', err?.message || String(err));
     }
   });
 
@@ -863,9 +1077,114 @@ function bindEvents() {
     try {
       const text = await file.text();
       await importFullVault(text);
-      lockVault('Đã nhập file .vault! Vui lòng mở khóa lại.');
+      lockVault('Đã nhập file .vault! Vui lòng mở khóa lại Zero.');
     } catch (err) {
       showErrorDetail('Lỗi nhập file .vault', err?.message || String(err));
+    }
+  });
+
+  // Settings events
+  document.getElementById('toggle-biometric')?.addEventListener('change', async (e) => {
+    const enabled = e.target.checked;
+    if (enabled) {
+      const avail = await isBiometricAvailable();
+      if (!avail.available) {
+        e.target.checked = false;
+        showToast(avail.reason || 'Thiết bị không hỗ trợ mở khóa bằng vân tay.');
+        return;
+      }
+      try {
+        await saveBiometricSecret(state.currentSecret);
+        state.meta.biometricEnabled = true;
+        await writeMeta(state.meta);
+        showToast('Đã bật mở khóa bằng vân tay.');
+      } catch (err) {
+        e.target.checked = false;
+        showErrorDetail('Không thể bật vân tay', err?.message || String(err));
+      }
+    } else {
+      await clearBiometricSecret();
+      state.meta.biometricEnabled = false;
+      await writeMeta(state.meta);
+      showToast('Đã tắt mở khóa bằng vân tay.');
+    }
+  });
+
+  document.getElementById('toggle-auto-exit')?.addEventListener('change', async (e) => {
+    state.meta.autoExitOnFail = e.target.checked;
+    await writeMeta(state.meta);
+    showToast(e.target.checked ? 'Đã bật tự thoát khi nhập sai.' : 'Đã tắt tự thoát khi nhập sai.');
+  });
+
+  document.querySelectorAll('[data-settings-lock]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.settingsLockType = btn.dataset.settingsLock;
+      render();
+    });
+  });
+
+  document.getElementById('change-lock-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const newSecret = document.getElementById('new-lock-secret').value;
+    const confirmSecret = document.getElementById('confirm-lock-secret').value;
+    const lockType = state.settingsLockType;
+
+    const errMsg = validateSecret(newSecret, lockType);
+    if (errMsg) {
+      showToast(errMsg);
+      return;
+    }
+    if (newSecret !== confirmSecret) {
+      showToast('Xác nhận mật khẩu / mã PIN không khớp.');
+      return;
+    }
+
+    const saveBtn = document.getElementById('save-lock-btn');
+    saveBtn.disabled = true;
+    saveBtn.textContent = 'Đang cập nhật...';
+
+    try {
+      const newSalt = generateSalt();
+      const newKek = await deriveKey(newSecret, newSalt);
+
+      let activeDek = state.key;
+      if (state.isLegacyKey) {
+        // Migrate legacy vault once: create new DEK, re-encrypt all .enc files & vault_data.enc
+        const newDek = await generateDEK();
+        const allFiles = [...(state.vault.media || []), ...(state.vault.docs || [])];
+        for (const item of allFiles) {
+          const plainBuf = await loadDecryptedFile(state.key, item.id);
+          await saveEncryptedFile(newDek, item.id, plainBuf);
+        }
+        state.key = newDek;
+        state.isLegacyKey = false;
+        activeDek = newDek;
+        await persistVault();
+      }
+
+      const wrappedDek = await wrapDEK(newKek, activeDek);
+      const updatedMeta = {
+        ...(state.meta || {}),
+        salt: arrayBufferToBase64(newSalt),
+        iterations: 600000,
+        lockType,
+        wrappedDek
+      };
+      await writeMeta(updatedMeta);
+      state.meta = updatedMeta;
+      state.currentSecret = newSecret;
+
+      if (updatedMeta.biometricEnabled) {
+        await saveBiometricSecret(newSecret);
+      }
+
+      showToast(lockType === 'pin' ? 'Đã chuyển sang Mã PIN nhanh!' : 'Đã chuyển sang Mật khẩu chữ + số!');
+      state.modal = null;
+      render();
+    } catch (err) {
+      showErrorDetail('Lỗi đổi phương thức khóa', err?.message || String(err));
+      saveBtn.disabled = false;
+      saveBtn.textContent = 'Lưu phương thức khóa';
     }
   });
 }
