@@ -1,0 +1,8 @@
+{
+  "appId": "com.ketsat.baomat",
+  "appName": "Két Sắt Bảo Mật",
+  "webDir": "dist",
+  "server": {
+    "androidScheme": "https"
+  }
+}

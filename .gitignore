@@ -1,0 +1,16 @@
+# Dependencies
+node_modules/
+
+# Build output (regenerated during CI build)
+dist/
+
+# Logs
+*.log
+npm-debug.log*
+
+# Editor & OS files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.local

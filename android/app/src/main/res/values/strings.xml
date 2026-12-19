@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Két Sắt Bảo Mật</string>
+    <string name="title_activity_main">Két Sắt Bảo Mật</string>
+    <string name="package_name">com.ketsat.baomat</string>
+    <string name="custom_url_scheme">com.ketsat.baomat</string>
+</resources>
