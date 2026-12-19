@@ -1,5 +1,6 @@
 import { App as CapApp } from '@capacitor/app';
 import { Capacitor } from '@capacitor/core';
+import { FilePicker } from '@capawesome/capacitor-file-picker';
 import {
   authenticateWithBiometric,
   clearBiometricSecret,
@@ -24,11 +25,13 @@ import {
   loadDecryptedFile,
   loadVaultData,
   readMeta,
+  readNativeFileAsArrayBuffer,
   saveEncryptedFile,
   saveVaultData,
   tryDeleteOriginalFile,
   writeMeta
 } from './services/storage.js';
+import { checkForOtaUpdate, initOtaUpdater } from './services/updater.js';
 
 const AUTO_LOCK_MS = 2 * 60 * 1000; // 2 minutes
 const CLIPBOARD_CLEAR_MS = 30 * 1000; // 30 seconds
@@ -132,10 +135,38 @@ const state = {
   biometricAutoTriggered: false,
   setupLockType: 'password',
   settingsLockType: 'password',
+  selectionMode: false,
+  selectedMediaIds: new Set(),
+  lightbox: null,
   modal: null,
   toastMsg: '',
   toastTimer: null
 };
+
+const mediaUrlCache = new Map();
+const mediaLoadingSet = new Set();
+
+function clearMediaCache() {
+  for (const entry of mediaUrlCache.values()) {
+    if (entry?.url) URL.revokeObjectURL(entry.url);
+  }
+  mediaUrlCache.clear();
+  mediaLoadingSet.clear();
+}
+
+function revokeMediaCacheItem(id) {
+  const entry = mediaUrlCache.get(id);
+  if (entry?.url) URL.revokeObjectURL(entry.url);
+  mediaUrlCache.delete(id);
+  mediaLoadingSet.delete(id);
+}
+
+function formatDuration(seconds) {
+  if (!Number.isFinite(seconds) || seconds <= 0) return '';
+  const mins = Math.floor(seconds / 60);
+  const secs = Math.floor(seconds % 60);
+  return `${mins}:${secs.toString().padStart(2, '0')}`;
+}
 
 const appEl = document.getElementById('app');
 
@@ -176,9 +207,13 @@ function lockVault(reason = '') {
   state.isLegacyKey = false;
   state.currentSecret = null;
   state.vault = { passwords: [], notes: [], media: [], docs: [] };
+  state.selectionMode = false;
+  state.selectedMediaIds = new Set();
+  state.lightbox = null;
   state.modal = null;
   state.pickingFile = false;
   state.biometricAutoTriggered = false;
+  clearMediaCache();
   clearTimeout(state.inactivityTimer);
   render();
   if (reason) showToast(reason);
@@ -315,7 +350,7 @@ async function renderAuthScreen() {
   appEl.innerHTML = `
     <div class="auth-screen">
       <div class="auth-box">
-        <div class="auth-logo">⭕</div>
+        <div class="auth-logo"><img src="/zero-logo.png" alt="Zero" class="zero-logo-img" /></div>
         <h1 class="auth-title">Zero</h1>
         <p class="auth-desc">
           ${isSetup
@@ -412,6 +447,7 @@ async function renderAuthScreen() {
           wrappedDek,
           biometricEnabled: false,
           autoExitOnFail: true,
+          autoDeleteOriginal: true,
           createdAt: new Date().toISOString()
         };
         await writeMeta(newMeta);
@@ -526,44 +562,199 @@ function renderNotesTab() {
   `;
 }
 
+function renderMediaCellInner(item, cached) {
+  const { mime } = resolveFileInfo({ name: item.name, type: item.mime }, 'media');
+  const isSelected = state.selectedMediaIds.has(item.id);
+  const checkHtml = state.selectionMode
+    ? `<div class="media-select-check">${isSelected ? '✓' : ''}</div>`
+    : '';
+
+  if (!cached) {
+    return `
+      <div class="media-thumb-placeholder">
+        <span>${mime.startsWith('video/') ? '🎬' : mime.startsWith('audio/') ? '🎵' : '🖼️'}</span>
+        <span>Đang tải...</span>
+      </div>
+      ${checkHtml}
+    `;
+  }
+
+  if (mime.startsWith('image/')) {
+    return `<img class="media-thumb" src="${cached.url}" alt="${escapeHtml(item.name)}" loading="lazy" />${checkHtml}`;
+  }
+  if (mime.startsWith('video/')) {
+    return `
+      <video class="media-thumb" src="${cached.url}#t=0.1" muted playsinline preload="metadata" data-video-thumb="${item.id}"></video>
+      <div class="media-video-badge" data-video-badge="${item.id}">▶${cached.duration ? ' ' + cached.duration : ''}</div>
+      ${checkHtml}
+    `;
+  }
+  return `
+    <div class="media-thumb-placeholder">
+      <span style="font-size:1.6rem;">🎵</span>
+      <span>${escapeHtml(item.name)}</span>
+    </div>
+    ${checkHtml}
+  `;
+}
+
+async function ensureMediaCached(item) {
+  if (mediaUrlCache.has(item.id)) return mediaUrlCache.get(item.id);
+  if (!state.unlocked || !state.key) throw new Error('Zero đang bị khóa.');
+  const buf = await loadDecryptedFile(state.key, item.id);
+  const { mime } = resolveFileInfo({ name: item.name, type: item.mime }, 'media');
+  const blob = new Blob([buf], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const entry = { url, mime, duration: '' };
+  mediaUrlCache.set(item.id, entry);
+  return entry;
+}
+
+function hydrateMediaThumbnails() {
+  if (!state.unlocked || state.activeTab !== 'media') return;
+  for (const item of state.vault.media) {
+    if (mediaUrlCache.has(item.id) || mediaLoadingSet.has(item.id)) continue;
+    mediaLoadingSet.add(item.id);
+    ensureMediaCached(item)
+      .then((cached) => {
+        mediaLoadingSet.delete(item.id);
+        if (!state.unlocked || state.activeTab !== 'media') return;
+        const cell = document.querySelector(`.media-cell[data-media-id="${item.id}"]`);
+        if (cell) {
+          cell.innerHTML = renderMediaCellInner(item, cached);
+          const vid = cell.querySelector(`video[data-video-thumb="${item.id}"]`);
+          if (vid) {
+            vid.addEventListener('loadedmetadata', () => {
+              const dur = formatDuration(vid.duration);
+              if (dur) {
+                cached.duration = dur;
+                const badge = cell.querySelector(`[data-video-badge="${item.id}"]`);
+                if (badge) badge.textContent = `▶ ${dur}`;
+              }
+            }, { once: true });
+          }
+        }
+      })
+      .catch(() => {
+        mediaLoadingSet.delete(item.id);
+      });
+  }
+}
+
 function renderMediaTab() {
   const list = state.vault.media;
+  const selectedCount = state.selectedMediaIds.size;
+  const isNative = Capacitor.isNativePlatform();
+
   return `
     <div class="toolbar">
       <strong>Media (${list.length})</strong>
-      <label class="btn btn-primary btn-sm" style="cursor:pointer;">
-        + Nhập Media
-        <input type="file" id="add-media-input" accept="image/*,video/*,audio/*,.jpg,.jpeg,.png,.webp,.heic,.gif,.mp4,.mov,.mkv,.mp3,.m4a,.wav" multiple style="display:none;" />
-      </label>
+      <div class="row">
+        ${list.length > 0 ? `
+          <button class="btn btn-sm" id="toggle-select-media-btn">
+            ${state.selectionMode ? 'Xong' : 'Chọn'}
+          </button>
+        ` : ''}
+        ${isNative ? `
+          <button class="btn btn-primary btn-sm" id="native-add-media-btn">+ Nhập Media</button>
+        ` : `
+          <label class="btn btn-primary btn-sm" style="cursor:pointer;">
+            + Nhập Media
+            <input type="file" id="add-media-input" accept="image/*,video/*,audio/*,.jpg,.jpeg,.png,.webp,.heic,.gif,.mp4,.mov,.mkv,.mp3,.m4a,.wav" multiple style="display:none;" />
+          </label>
+        `}
+      </div>
     </div>
-    ${list.length === 0 ? '<div class="empty-state">Chưa có Ảnh, Video hoặc Âm thanh nào.</div>' : ''}
-    ${list.map((item) => `
-      <div class="card">
-        <div class="card-header">
-          <div>
-            <div class="card-title">${escapeHtml(item.name)}</div>
-            <div class="card-sub">${escapeHtml(item.mime)} • ${formatSize(item.size)}</div>
-          </div>
-          <button class="btn btn-danger btn-sm" data-del-file="media:${item.id}">Xóa</button>
-        </div>
-        <div class="row-wrap">
-          <button class="btn btn-primary btn-sm" data-view-media="${item.id}">Xem / Phát</button>
-          <button class="btn btn-sm" data-export-file="media:${item.id}">Xuất ra Download</button>
+
+    ${state.selectionMode ? `
+      <div class="batch-bar">
+        <span style="font-size:0.82rem;font-weight:600;">Đã chọn ${selectedCount}</span>
+        <div class="row">
+          <button class="btn btn-sm" id="batch-select-all-btn">${selectedCount === list.length ? 'Bỏ chọn' : 'Tất cả'}</button>
+          <button class="btn btn-primary btn-sm" id="batch-export-btn" ${selectedCount === 0 ? 'disabled' : ''}>Xuất (${selectedCount})</button>
+          <button class="btn btn-danger btn-sm" id="batch-delete-btn" ${selectedCount === 0 ? 'disabled' : ''}>Xóa (${selectedCount})</button>
         </div>
       </div>
-    `).join('')}
+    ` : ''}
+
+    ${list.length === 0 ? '<div class="empty-state">Chưa có Ảnh, Video hoặc Âm thanh nào.</div>' : `
+      <div class="media-grid">
+        ${list.map((item) => {
+          const cached = mediaUrlCache.get(item.id);
+          const isSelected = state.selectedMediaIds.has(item.id);
+          return `
+            <div class="media-cell ${isSelected ? 'selected' : ''}" data-media-id="${item.id}">
+              ${renderMediaCellInner(item, cached)}
+            </div>
+          `;
+        }).join('')}
+      </div>
+    `}
+  `;
+}
+
+function renderLightbox() {
+  if (!state.lightbox) return '';
+  const list = state.vault.media;
+  const idx = state.lightbox.index;
+  const item = list[idx];
+  if (!item) return '';
+
+  const cached = mediaUrlCache.get(item.id);
+  const { mime } = resolveFileInfo({ name: item.name, type: item.mime }, 'media');
+
+  let mediaEl = `<div class="empty-state" style="color:#fff;">Đang giải mã...</div>`;
+  if (cached) {
+    if (mime.startsWith('image/')) {
+      mediaEl = `<img class="lightbox-media" src="${cached.url}" alt="${escapeHtml(item.name)}" />`;
+    } else if (mime.startsWith('video/')) {
+      mediaEl = `<video class="lightbox-media" src="${cached.url}" controls autoplay playsinline></video>`;
+    } else if (mime.startsWith('audio/')) {
+      mediaEl = `
+        <div style="width:90%;max-width:420px;text-align:center;color:#fff;">
+          <div style="font-size:3rem;margin-bottom:14px;">🎵</div>
+          <audio style="width:100%;" src="${cached.url}" controls autoplay></audio>
+        </div>
+      `;
+    } else {
+      mediaEl = `<div class="empty-state" style="color:#fff;">Không hỗ trợ xem trực tiếp (${escapeHtml(mime)}).</div>`;
+    }
+  }
+
+  return `
+    <div class="lightbox" id="lightbox-root">
+      <div class="lightbox-top">
+        <button class="btn btn-sm" id="lb-close-btn">✕</button>
+        <div class="lightbox-title">${escapeHtml(item.name)}</div>
+        <div class="lightbox-counter">${idx + 1} / ${list.length}</div>
+      </div>
+      <div class="lightbox-stage" id="lb-stage">
+        ${idx > 0 ? '<button class="lightbox-nav prev" id="lb-prev-btn">‹</button>' : ''}
+        ${mediaEl}
+        ${idx < list.length - 1 ? '<button class="lightbox-nav next" id="lb-next-btn">›</button>' : ''}
+      </div>
+      <div class="lightbox-bottom">
+        <button class="lightbox-action-btn" id="lb-export-btn">⬇ Xuất ra Download</button>
+        <button class="lightbox-action-btn danger" id="lb-delete-btn">🗑 Xóa khỏi Zero</button>
+      </div>
+    </div>
   `;
 }
 
 function renderDocsTab() {
   const list = state.vault.docs;
+  const isNative = Capacitor.isNativePlatform();
   return `
     <div class="toolbar">
       <strong>Tài liệu (${list.length})</strong>
-      <label class="btn btn-primary btn-sm" style="cursor:pointer;">
-        + Nhập Tài liệu
-        <input type="file" id="add-doc-input" multiple style="display:none;" />
-      </label>
+      ${isNative ? `
+        <button class="btn btn-primary btn-sm" id="native-add-doc-btn">+ Nhập Tài liệu</button>
+      ` : `
+        <label class="btn btn-primary btn-sm" style="cursor:pointer;">
+          + Nhập Tài liệu
+          <input type="file" id="add-doc-input" multiple style="display:none;" />
+        </label>
+      `}
     </div>
     ${list.length === 0 ? '<div class="empty-state">Chưa có tài liệu nào (PDF, Word, Excel, ZIP...).</div>' : ''}
     ${list.map((item) => `
@@ -686,6 +877,7 @@ function renderModal() {
   if (state.modal.type === 'settings') {
     const bioEnabled = Boolean(state.meta?.biometricEnabled);
     const autoExitEnabled = state.meta?.autoExitOnFail !== false;
+    const autoDeleteEnabled = state.meta?.autoDeleteOriginal !== false;
     const isPin = state.settingsLockType === 'pin';
 
     return `
@@ -718,7 +910,24 @@ function renderModal() {
             </label>
           </div>
 
+          <div class="setting-row">
+            <div>
+              <div class="setting-label">Tự động xóa file gốc sau khi nhập</div>
+              <div class="setting-desc">Xóa ảnh/video khỏi Bộ sưu tập sau khi mã hóa xong. Android 11+ cần cấp quyền "Truy cập tất cả tệp" trong Cài đặt máy.</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="toggle-auto-delete" ${autoDeleteEnabled ? 'checked' : ''} />
+              <span class="slider"></span>
+            </label>
+          </div>
+
           <div style="margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border);">
+            <button type="button" class="btn btn-block" id="check-ota-btn" style="margin-bottom: 12px;">
+              🔄 Kiểm tra cập nhật nóng (OTA)
+            </button>
+          </div>
+
+          <div style="padding-top: 12px; border-top: 1px solid var(--border);">
             <div class="setting-label" style="margin-bottom: 8px;">Phương thức khóa</div>
             <div class="segmented">
               <button type="button" class="segmented-btn ${!isPin ? 'active' : ''}" data-settings-lock="password">Mật khẩu chữ + số</button>
@@ -766,7 +975,7 @@ function render() {
   appEl.innerHTML = `
     <div class="app-shell">
       <header class="header">
-        <div class="header-title">⭕ Zero</div>
+        <div class="header-title"><img src="/zero-logo.png" alt="Zero" class="header-logo-img" /> Zero</div>
         <div class="header-actions">
           <button class="btn btn-sm" id="settings-btn">⚙️</button>
           <button class="btn btn-sm" id="backup-btn">Sao lưu</button>
@@ -789,10 +998,14 @@ function render() {
         </button>
       </nav>
     </div>
+    ${renderLightbox()}
     ${renderModal()}
   `;
 
   bindEvents();
+  if (state.activeTab === 'media') {
+    hydrateMediaThumbnails();
+  }
 }
 
 function bindEvents() {
@@ -860,7 +1073,49 @@ function bindEvents() {
     });
   });
 
-  // Media & Docs import
+  // Media & Docs import (Web File API + Native Capacitor FilePicker)
+  const importOneEntry = async ({ name, mimeType, size, path, getBuffer }, requestedCategory) => {
+    const { mime, category } = resolveFileInfo({ name, type: mimeType }, requestedCategory);
+    const id = crypto.randomUUID();
+    let fileSaved = false;
+
+    const buffer = await getBuffer();
+    if (!buffer || buffer.byteLength === 0) {
+      throw new Error('Tệp rỗng (0 byte) hoặc không đọc được dữ liệu từ bộ nhớ.');
+    }
+
+    await saveEncryptedFile(state.key, id, buffer);
+    fileSaved = true;
+
+    const entry = {
+      id,
+      name: name || `file-${id.slice(0, 8)}`,
+      mime,
+      size: size || buffer.byteLength,
+      addedAt: new Date().toISOString()
+    };
+    state.vault[category].push(entry);
+
+    try {
+      await persistVault();
+    } catch (persistErr) {
+      state.vault[category] = state.vault[category].filter((item) => item.id !== id);
+      await deleteEncryptedFile(id);
+      throw persistErr;
+    }
+
+    let deleteWarning = '';
+    const autoDelete = state.meta?.autoDeleteOriginal !== false;
+    if (autoDelete && path) {
+      const delRes = await tryDeleteOriginalFile(path);
+      if (!delRes.deleted) {
+        deleteWarning = `Không thể tự xóa tệp gốc "${name}" (hãy cấp quyền Quản lý tất cả tệp cho Zero trong Cài đặt Android).`;
+      }
+    }
+
+    return { category, fileSaved, deleteWarning };
+  };
+
   const handleFileImport = async (fileList, requestedCategory) => {
     state.pickingFile = false;
     const files = Array.from(fileList || []);
@@ -875,49 +1130,22 @@ function bindEvents() {
 
     let successCount = 0;
     const errors = [];
+    const warnings = [];
     let lastTargetCategory = requestedCategory;
 
     for (const file of files) {
-      const { mime, category } = resolveFileInfo(file, requestedCategory);
-      lastTargetCategory = category;
-      const id = crypto.randomUUID();
-      let fileSaved = false;
-
       try {
-        const buffer = await readFileAsArrayBuffer(file);
-        if (!buffer || buffer.byteLength === 0) {
-          throw new Error('Tệp rỗng (0 byte) hoặc không đọc được dữ liệu từ bộ nhớ.');
-        }
-
-        await saveEncryptedFile(state.key, id, buffer);
-        fileSaved = true;
-
-        const entry = {
-          id,
-          name: file.name || `file-${id.slice(0, 8)}`,
-          mime,
-          size: file.size || buffer.byteLength,
-          addedAt: new Date().toISOString()
-        };
-        state.vault[category].push(entry);
-
-        try {
-          await persistVault();
-        } catch (persistErr) {
-          state.vault[category] = state.vault[category].filter((item) => item.id !== id);
-          await deleteEncryptedFile(id);
-          throw persistErr;
-        }
-
-        if (file.path) {
-          await tryDeleteOriginalFile(file.path);
-        }
-
+        const res = await importOneEntry({
+          name: file.name,
+          mimeType: file.type,
+          size: file.size,
+          path: file.path || null,
+          getBuffer: () => readFileAsArrayBuffer(file)
+        }, requestedCategory);
+        lastTargetCategory = res.category;
+        if (res.deleteWarning) warnings.push(res.deleteWarning);
         successCount++;
       } catch (err) {
-        if (fileSaved) {
-          await deleteEncryptedFile(id);
-        }
         errors.push(`• ${file.name || 'Tệp không tên'}: ${err?.message || String(err)}`);
       }
     }
@@ -929,6 +1157,9 @@ function bindEvents() {
     if (errors.length > 0) {
       const summary = successCount > 0 ? `Đã lưu thành công ${successCount} tệp.\n\nCác tệp bị lỗi:\n` : '';
       showErrorDetail('Lỗi khi nhập tệp vào Zero', summary + errors.join('\n'));
+    } else if (warnings.length > 0) {
+      showToast(`Đã lưu ${successCount} tệp. ${warnings[0]}`, 5000);
+      render();
     } else if (successCount > 0) {
       showToast(`Đã mã hóa và lưu thành công ${successCount} tệp vào Zero!`);
       render();
@@ -936,6 +1167,76 @@ function bindEvents() {
       render();
     }
   };
+
+  const handleNativePick = async (requestedCategory) => {
+    if (!state.unlocked || !state.key) {
+      showErrorDetail('Zero đã bị khóa', 'Vui lòng mở khóa lại Zero trước khi nhập tệp.');
+      return;
+    }
+
+    state.pickingFile = true;
+    try {
+      const result = requestedCategory === 'media'
+        ? await FilePicker.pickMedia({ multiple: true })
+        : await FilePicker.pickFiles({ multiple: true });
+
+      const picked = result?.files || [];
+      if (!picked.length) return;
+
+      showToast(`Đang mã hóa và lưu ${picked.length} tệp...`, 10000);
+
+      let successCount = 0;
+      const errors = [];
+      const warnings = [];
+      let lastTargetCategory = requestedCategory;
+
+      for (const f of picked) {
+        try {
+          const res = await importOneEntry({
+            name: f.name,
+            mimeType: f.mimeType,
+            size: f.size,
+            path: f.path,
+            getBuffer: () => {
+              if (f.blob) return f.blob.arrayBuffer();
+              if (f.path) return readNativeFileAsArrayBuffer(f.path);
+              throw new Error('Không lấy được đường dẫn tệp từ trình chọn.');
+            }
+          }, requestedCategory);
+          lastTargetCategory = res.category;
+          if (res.deleteWarning) warnings.push(res.deleteWarning);
+          successCount++;
+        } catch (err) {
+          errors.push(`• ${f.name || 'Tệp không tên'}: ${err?.message || String(err)}`);
+        }
+      }
+
+      if (successCount > 0 && state.activeTab !== lastTargetCategory) {
+        state.activeTab = lastTargetCategory;
+      }
+
+      if (errors.length > 0) {
+        const summary = successCount > 0 ? `Đã lưu thành công ${successCount} tệp.\n\nCác tệp bị lỗi:\n` : '';
+        showErrorDetail('Lỗi khi nhập tệp vào Zero', summary + errors.join('\n'));
+      } else if (warnings.length > 0) {
+        showToast(`Đã lưu ${successCount} tệp. ${warnings[0]}`, 5000);
+        render();
+      } else if (successCount > 0) {
+        showToast(`Đã mã hóa và lưu thành công ${successCount} tệp vào Zero!`);
+        render();
+      }
+    } catch (err) {
+      const msg = err?.message || String(err);
+      if (!/cancel/i.test(msg)) {
+        showErrorDetail('Lỗi chọn tệp', msg);
+      }
+    } finally {
+      state.pickingFile = false;
+    }
+  };
+
+  document.getElementById('native-add-media-btn')?.addEventListener('click', () => handleNativePick('media'));
+  document.getElementById('native-add-doc-btn')?.addEventListener('click', () => handleNativePick('docs'));
 
   const mediaInput = document.getElementById('add-media-input');
   mediaInput?.addEventListener('click', () => {
@@ -957,25 +1258,187 @@ function bindEvents() {
     e.target.value = '';
   });
 
-  // View Media
-  document.querySelectorAll('[data-view-media]').forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      const item = state.vault.media.find((m) => m.id === btn.dataset.viewMedia);
-      if (!item) return;
+  // Media Gallery Grid, Selection & Lightbox
+  document.getElementById('toggle-select-media-btn')?.addEventListener('click', () => {
+    state.selectionMode = !state.selectionMode;
+    if (!state.selectionMode) state.selectedMediaIds.clear();
+    render();
+  });
+
+  document.getElementById('batch-select-all-btn')?.addEventListener('click', () => {
+    if (state.selectedMediaIds.size === state.vault.media.length) {
+      state.selectedMediaIds.clear();
+    } else {
+      state.selectedMediaIds = new Set(state.vault.media.map((m) => m.id));
+    }
+    render();
+  });
+
+  document.getElementById('batch-export-btn')?.addEventListener('click', async () => {
+    const ids = Array.from(state.selectedMediaIds);
+    if (!ids.length) return;
+    showToast(`Đang xuất ${ids.length} tệp ra Download...`, 8000);
+    let ok = 0;
+    for (const id of ids) {
+      const item = state.vault.media.find((m) => m.id === id);
+      if (!item) continue;
       try {
-        showToast('Đang giải mã media...', 5000);
         const buf = await loadDecryptedFile(state.key, item.id);
-        const { mime } = resolveFileInfo({ name: item.name, type: item.mime }, 'media');
-        const blob = new Blob([buf], { type: mime });
-        const url = URL.createObjectURL(blob);
-        state.toastMsg = '';
-        renderToast();
-        state.modal = { type: 'view-media', name: item.name, mime, url };
+        await exportFileToDownloads(item.name, buf, item.mime);
+        ok++;
+      } catch (err) {
+        showErrorDetail('Lỗi xuất tệp hàng loạt', `${item.name}: ${err?.message || String(err)}`);
+        return;
+      }
+    }
+    state.selectionMode = false;
+    state.selectedMediaIds.clear();
+    showToast(`Đã xuất ${ok} tệp ra thư mục Download!`);
+    render();
+  });
+
+  document.getElementById('batch-delete-btn')?.addEventListener('click', async () => {
+    const ids = Array.from(state.selectedMediaIds);
+    if (!ids.length) return;
+    try {
+      for (const id of ids) {
+        await deleteEncryptedFile(id);
+        revokeMediaCacheItem(id);
+      }
+      state.vault.media = state.vault.media.filter((m) => !state.selectedMediaIds.has(m.id));
+      await persistVault();
+      state.selectionMode = false;
+      state.selectedMediaIds.clear();
+      showToast(`Đã xóa ${ids.length} tệp khỏi Zero.`);
+      render();
+    } catch (err) {
+      showErrorDetail('Lỗi xóa hàng loạt', err?.message || String(err));
+    }
+  });
+
+  document.querySelectorAll('.media-cell').forEach((cell) => {
+    const id = cell.dataset.mediaId;
+    let pressTimer = null;
+    let longPressed = false;
+
+    cell.addEventListener('pointerdown', () => {
+      longPressed = false;
+      pressTimer = setTimeout(() => {
+        longPressed = true;
+        state.selectionMode = true;
+        state.selectedMediaIds.add(id);
         render();
+      }, 480);
+    });
+
+    const cancelPress = () => {
+      clearTimeout(pressTimer);
+    };
+    cell.addEventListener('pointerup', cancelPress);
+    cell.addEventListener('pointercancel', cancelPress);
+    cell.addEventListener('pointermove', cancelPress);
+
+    cell.addEventListener('click', async () => {
+      if (longPressed) return;
+      if (state.selectionMode) {
+        if (state.selectedMediaIds.has(id)) {
+          state.selectedMediaIds.delete(id);
+        } else {
+          state.selectedMediaIds.add(id);
+        }
+        render();
+        return;
+      }
+      const idx = state.vault.media.findIndex((m) => m.id === id);
+      if (idx < 0) return;
+      state.lightbox = { index: idx };
+      render();
+      const item = state.vault.media[idx];
+      if (item && !mediaUrlCache.has(item.id)) {
+        try {
+          await ensureMediaCached(item);
+          if (state.lightbox?.index === idx) render();
+        } catch (err) {
+          showErrorDetail('Lỗi mở Media', err?.message || String(err));
+        }
+      }
+    });
+  });
+
+  // Lightbox controls & touch swipe
+  const openLightboxIndex = async (newIdx) => {
+    if (newIdx < 0 || newIdx >= state.vault.media.length) return;
+    state.lightbox = { index: newIdx };
+    render();
+    const item = state.vault.media[newIdx];
+    if (item && !mediaUrlCache.has(item.id)) {
+      try {
+        await ensureMediaCached(item);
+        if (state.lightbox?.index === newIdx) render();
       } catch (err) {
         showErrorDetail('Lỗi mở Media', err?.message || String(err));
       }
-    });
+    }
+  };
+
+  document.getElementById('lb-close-btn')?.addEventListener('click', () => {
+    state.lightbox = null;
+    render();
+  });
+  document.getElementById('lb-prev-btn')?.addEventListener('click', () => {
+    if (state.lightbox) openLightboxIndex(state.lightbox.index - 1);
+  });
+  document.getElementById('lb-next-btn')?.addEventListener('click', () => {
+    if (state.lightbox) openLightboxIndex(state.lightbox.index + 1);
+  });
+
+  const lbStage = document.getElementById('lb-stage');
+  if (lbStage) {
+    let touchStartX = 0;
+    lbStage.addEventListener('touchstart', (e) => {
+      touchStartX = e.changedTouches[0].clientX;
+    }, { passive: true });
+    lbStage.addEventListener('touchend', (e) => {
+      const dx = e.changedTouches[0].clientX - touchStartX;
+      if (Math.abs(dx) > 45 && state.lightbox) {
+        if (dx < 0) openLightboxIndex(state.lightbox.index + 1);
+        else openLightboxIndex(state.lightbox.index - 1);
+      }
+    }, { passive: true });
+  }
+
+  document.getElementById('lb-export-btn')?.addEventListener('click', async () => {
+    const item = state.vault.media[state.lightbox?.index];
+    if (!item) return;
+    try {
+      showToast('Đang xuất tệp ra Download...', 4000);
+      const buf = await loadDecryptedFile(state.key, item.id);
+      const savedPath = await exportFileToDownloads(item.name, buf, item.mime);
+      showToast(`Đã xuất ra: ${savedPath}`);
+    } catch (err) {
+      showErrorDetail('Lỗi xuất tệp', err?.message || String(err));
+    }
+  });
+
+  document.getElementById('lb-delete-btn')?.addEventListener('click', async () => {
+    const idx = state.lightbox?.index;
+    const item = state.vault.media[idx];
+    if (!item) return;
+    try {
+      state.vault.media = state.vault.media.filter((m) => m.id !== item.id);
+      await deleteEncryptedFile(item.id);
+      revokeMediaCacheItem(item.id);
+      await persistVault();
+      if (state.vault.media.length === 0) {
+        state.lightbox = null;
+      } else {
+        state.lightbox = { index: Math.min(idx, state.vault.media.length - 1) };
+      }
+      showToast('Đã xóa khỏi Zero.');
+      render();
+    } catch (err) {
+      showErrorDetail('Lỗi xóa tệp', err?.message || String(err));
+    }
   });
 
   // Export File to Downloads
@@ -1116,6 +1579,18 @@ function bindEvents() {
     showToast(e.target.checked ? 'Đã bật tự thoát khi nhập sai.' : 'Đã tắt tự thoát khi nhập sai.');
   });
 
+  document.getElementById('toggle-auto-delete')?.addEventListener('change', async (e) => {
+    state.meta.autoDeleteOriginal = e.target.checked;
+    await writeMeta(state.meta);
+    showToast(e.target.checked ? 'Đã bật tự động xóa file gốc sau khi nhập.' : 'Đã tắt tự động xóa file gốc.');
+  });
+
+  document.getElementById('check-ota-btn')?.addEventListener('click', async () => {
+    showToast('Đang kiểm tra bản cập nhật mới...', 4000);
+    const res = await checkForOtaUpdate(false);
+    showToast(res.message || 'Hoàn tất kiểm tra cập nhật.');
+  });
+
   document.querySelectorAll('[data-settings-lock]').forEach((btn) => {
     btn.addEventListener('click', () => {
       state.settingsLockType = btn.dataset.settingsLock;
@@ -1189,4 +1664,7 @@ function bindEvents() {
   });
 }
 
+initOtaUpdater().then(() => {
+  checkForOtaUpdate(true);
+});
 render();

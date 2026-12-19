@@ -3,6 +3,7 @@ import { Filesystem, Directory, Encoding } from '@capacitor/filesystem';
 import {
   arrayBufferToBase64Async,
   base64ToArrayBuffer,
+  base64ToArrayBufferAsync,
   decryptFileFromBase64,
   decryptText,
   encryptFileToBase64,
@@ -275,16 +276,27 @@ export async function deleteEncryptedFile(fileId) {
 }
 
 /**
+ * Read a native Android file URI/path (content:// or file://) into an ArrayBuffer.
+ */
+export async function readNativeFileAsArrayBuffer(nativePathOrUri) {
+  const res = await Filesystem.readFile({ path: nativePathOrUri });
+  if (!res?.data) {
+    throw new Error('Không đọc được dữ liệu từ tệp gốc trên thiết bị.');
+  }
+  return base64ToArrayBufferAsync(res.data);
+}
+
+/**
  * Attempt to delete original file on Android after successful encryption.
  * Works when given a native file URI/path.
  */
 export async function tryDeleteOriginalFile(nativePathOrUri) {
-  if (!isNative() || !nativePathOrUri) return false;
+  if (!isNative() || !nativePathOrUri) return { deleted: false };
   try {
     await Filesystem.deleteFile({ path: nativePathOrUri });
-    return true;
-  } catch {
-    return false;
+    return { deleted: true };
+  } catch (err) {
+    return { deleted: false, error: formatError(err) };
   }
 }
 
