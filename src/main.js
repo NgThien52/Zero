@@ -112,15 +112,16 @@ function validateSecret(secret, lockType) {
 }
 
 function exitAppImmediately() {
-  try {
-    if (Capacitor.isNativePlatform()) {
+  if (Capacitor.isNativePlatform()) {
+    try {
       CapApp.exitApp();
-      return;
+      return true;
+    } catch {
+      return false;
     }
-  } catch {
-    // Fallback below
   }
-  window.close();
+  // Do not call window.close() on web preview (would blank the preview pane)
+  return false;
 }
 
 const state = {
@@ -367,7 +368,7 @@ async function renderAuthScreen() {
   appEl.innerHTML = `
     <div class="auth-screen">
       <div class="auth-box">
-        <div class="auth-logo"><img src="/zero-logo.png" alt="Zero" class="zero-logo-img" /></div>
+        <div class="auth-logo"><img src="./zero-logo.png" alt="Zero" class="zero-logo-img" /></div>
         <h1 class="auth-title">Zero</h1>
         <p class="auth-desc">
           ${isSetup
@@ -512,8 +513,7 @@ async function renderAuthScreen() {
       try {
         await unlockWithSecret(secret, meta);
       } catch {
-        if (autoExitOnFail) {
-          exitAppImmediately();
+        if (autoExitOnFail && exitAppImmediately()) {
           return;
         }
         showToast(isPin ? 'Sai mã PIN.' : 'Sai Master Password.');
@@ -1029,7 +1029,7 @@ function render() {
   appEl.innerHTML = `
     <div class="app-shell">
       <header class="header">
-        <div class="header-title"><img src="/zero-logo.png" alt="Zero" class="header-logo-img" /> Zero</div>
+        <div class="header-title"><img src="./zero-logo.png" alt="Zero" class="header-logo-img" /> Zero</div>
         <div class="header-actions">
           <button class="btn btn-sm btn-icon" id="settings-btn" aria-label="Cài đặt">${icon('Settings', 17)}</button>
           <button class="btn btn-sm" id="backup-btn">${icon('Download', 16)}<span>Sao lưu</span></button>

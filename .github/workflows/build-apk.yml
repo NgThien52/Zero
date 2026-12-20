@@ -47,6 +47,7 @@ jobs:
       - name: Package bundle.zip and version.json for OTA Live Update
         run: |
           mkdir -p ota-pages
+          cp -r dist/* ota-pages/
           (cd dist && zip -r ../ota-pages/bundle.zip .)
           cat <<EOF > ota-pages/version.json
           {
