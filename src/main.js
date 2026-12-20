@@ -131,6 +131,7 @@ const state = {
   clipboardTimer: null,
   pickingFile: false,
   biometricAutoTriggered: false,
+  biometricInFlight: false,
   setupLockType: 'password',
   settingsLockType: 'password',
   revealedPasswordIds: new Set(),
@@ -322,7 +323,8 @@ async function unlockWithSecret(secret, meta) {
 }
 
 async function triggerBiometricUnlock(meta) {
-  if (!meta) return;
+  if (!meta || state.biometricInFlight || state.unlocked) return;
+  state.biometricInFlight = true;
   try {
     const result = await authenticateWithBiometric();
     if (result?.ok && result.secret) {
@@ -332,12 +334,14 @@ async function triggerBiometricUnlock(meta) {
     const pwInput = document.getElementById('master-pw');
     if (pwInput) pwInput.focus();
     if (result?.reason && !result.cancelled) {
-      showToast(result.reason);
+      showToast(result.reason, 5000);
     }
   } catch (err) {
     const pwInput = document.getElementById('master-pw');
     if (pwInput) pwInput.focus();
     showToast('Vui lòng nhập PIN / Mật khẩu để mở khóa.');
+  } finally {
+    state.biometricInFlight = false;
   }
 }
 
@@ -543,10 +547,10 @@ async function renderAuthScreen() {
   if (biometricEnabled && !state.biometricAutoTriggered) {
     state.biometricAutoTriggered = true;
     setTimeout(() => {
-      if (!state.unlocked) {
+      if (!state.unlocked && !state.biometricInFlight) {
         triggerBiometricUnlock(meta);
       }
-    }, 250);
+    }, 450);
   }
 }
 
