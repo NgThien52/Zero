@@ -1408,9 +1408,10 @@ function renderModal() {
           ${isNative ? `
             <div class="setting-row">
               <div>
-                <div class="setting-label">Quyền xóa ngầm (All Files Access)</div>
-                <div class="setting-desc" style="color: ${state.allFilesAccessGranted ? 'var(--success)' : 'var(--gold)'}; font-weight: 600;">
-                  ${state.allFilesAccessGranted ? 'Đã cấp quyền — Xóa ngầm tức thì' : 'Chưa cấp quyền — Sẽ hiện hộp thoại xác nhận'}
+                <div class="setting-label">Quyền ẩn ảnh gốc khỏi Bộ sưu tập</div>
+                <div class="setting-desc">Cho phép Zero tự động ẩn tệp gốc vào vùng riêng tư khi nhập và khôi phục lại vị trí cũ khi xóa khỏi két</div>
+                <div class="setting-desc" style="color: ${state.allFilesAccessGranted ? 'var(--success)' : 'var(--gold)'}; font-weight: 600; margin-top: 3px;">
+                  ${state.allFilesAccessGranted ? 'Đã cấp quyền — Ẩn tức thì không cần hỏi lại' : 'Chưa cấp quyền — Sẽ hiện hộp thoại xác nhận của Android'}
                 </div>
               </div>
               <button type="button" class="btn btn-sm" id="open-all-files-btn">
@@ -1497,8 +1498,8 @@ function renderModal() {
                 <span class="health-val ${isNative ? 'health-ok' : 'health-warn'}">${isNative ? 'Đang bật' : 'Chỉ Android'}</span>
               </div>
               <div class="health-item">
-                <span class="health-label">Quyền xóa ảnh gốc (All Files)</span>
-                <span class="health-val ${state.allFilesAccessGranted ? 'health-ok' : 'health-warn'}">${state.allFilesAccessGranted ? 'Đã cấp quyền' : 'Cần cấp quyền'}</span>
+                <span class="health-label">Quyền ẩn ảnh gốc (All Files)</span>
+                <span class="health-val ${!isNative ? 'health-warn' : (state.allFilesAccessGranted ? 'health-ok' : 'health-warn')}">${!isNative ? 'Chỉ Android' : (state.allFilesAccessGranted ? 'Đã cấp quyền' : 'Cần cấp quyền')}</span>
               </div>
               <div class="health-item">
                 <span class="health-label">Sinh trắc học (Biometric Keystore)</span>
