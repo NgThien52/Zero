@@ -185,6 +185,8 @@ button, input, textarea {
   background: var(--surface-2);
   color: var(--text);
   line-height: 1.2;
+  white-space: nowrap;
+  flex-shrink: 0;
   transition: background 0.15s ease, border-color 0.15s ease, opacity 0.15s ease;
 }
 
@@ -219,8 +221,8 @@ button, input, textarea {
 }
 
 .btn-sm {
-  padding: 6px 10px;
-  font-size: 0.8rem;
+  padding: 6px 9px;
+  font-size: 0.78rem;
 }
 
 .btn-block {
@@ -411,8 +413,20 @@ button, input, textarea {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  flex-wrap: nowrap;
   margin-bottom: 14px;
-  gap: 8px;
+  gap: 6px;
+}
+
+.toolbar > strong {
+  white-space: nowrap;
+  flex-shrink: 0;
+  font-size: 0.96rem;
+}
+
+.toolbar .row {
+  gap: 6px;
+  flex-shrink: 0;
 }
 
 /* Settings & Controls */
@@ -866,11 +880,14 @@ button, input, textarea {
 
 .health-label {
   color: var(--text-muted);
+  min-width: 0;
 }
 
 .health-val {
   font-weight: 600;
   text-align: right;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .health-ok {

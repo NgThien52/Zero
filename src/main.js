@@ -904,7 +904,7 @@ function renderNotesTab() {
 
   return `
     <div class="toolbar">
-      <strong>Ghi chú mật (${list.length})</strong>
+      <strong>Ghi chú (${list.length})</strong>
       <div class="row">
         ${allList.length > 0 ? `
           <button class="btn btn-sm" id="toggle-select-notes-btn">
@@ -1375,7 +1375,6 @@ function renderModal() {
           <div class="setting-row">
             <div>
               <div class="setting-label">Mở khóa bằng vân tay</div>
-              <div class="setting-desc">Tự động quét vân tay khi mở Zero</div>
             </div>
             <label class="switch">
               <input type="checkbox" id="toggle-biometric" ${bioEnabled ? 'checked' : ''} />
@@ -1386,7 +1385,6 @@ function renderModal() {
           <div class="setting-row">
             <div>
               <div class="setting-label">Tự động ẩn ảnh gốc khỏi Bộ sưu tập khi nhập</div>
-              <div class="setting-desc">Ảnh sẽ biến mất khỏi Bộ sưu tập và tự động hiện lại khi bạn xóa khỏi Zero</div>
             </div>
             <label class="switch">
               <input type="checkbox" id="toggle-auto-delete" ${autoDeleteEnabled ? 'checked' : ''} />
@@ -1396,8 +1394,7 @@ function renderModal() {
 
           <div class="setting-row">
             <div>
-              <div class="setting-label" style="display:flex;align-items:center;gap:6px;">${icon('Smartphone', 15)}<span>Úp điện thoại khóa ngay (Flip-to-Lock)</span></div>
-              <div class="setting-desc">Tự khóa ngay khi úp sấp màn hình điện thoại xuống</div>
+              <div class="setting-label" style="display:flex;align-items:center;gap:6px;">${icon('Smartphone', 15)}<span>Úp điện thoại khóa ngay</span></div>
             </div>
             <label class="switch">
               <input type="checkbox" id="toggle-flip-lock" ${flipToLockEnabled ? 'checked' : ''} />
@@ -1409,9 +1406,8 @@ function renderModal() {
             <div class="setting-row">
               <div>
                 <div class="setting-label">Quyền ẩn ảnh gốc khỏi Bộ sưu tập</div>
-                <div class="setting-desc">Cho phép Zero tự động ẩn tệp gốc vào vùng riêng tư khi nhập và khôi phục lại vị trí cũ khi xóa khỏi Zero</div>
                 <div class="setting-desc" style="color: ${state.allFilesAccessGranted ? 'var(--success)' : 'var(--gold)'}; font-weight: 600; margin-top: 3px;">
-                  ${state.allFilesAccessGranted ? 'Đã cấp quyền — Ẩn tức thì không cần hỏi lại' : 'Chưa cấp quyền — Sẽ hiện hộp thoại xác nhận của Android'}
+                  ${state.allFilesAccessGranted ? 'Đã cấp quyền' : 'Chưa cấp quyền'}
                 </div>
               </div>
               <button type="button" class="btn btn-sm" id="open-all-files-btn">
@@ -1426,7 +1422,7 @@ function renderModal() {
             </button>
             <div id="ota-status-text" class="card-sub" style="text-align: center; margin-bottom: 8px;"></div>
             <a class="btn btn-sm btn-block" href="${escapeHtml(getApkDownloadUrl())}" target="_blank" rel="noopener" style="text-decoration: none;">
-              ${icon('Download', 15)}<span>Tải file app-debug.apk mới nhất</span>
+              ${icon('Download', 15)}<span>Tải bản cài đặt mới nhất</span>
             </a>
           </div>
 
@@ -1459,8 +1455,7 @@ function renderModal() {
 
           ${!state.isDecoy ? `
             <div style="margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border);">
-              <div class="setting-label" style="margin-bottom: 4px;">Danh sách mã PIN mồi (Cờ Caro)</div>
-              <div class="setting-desc" style="margin-bottom: 8px;">Nhập bất kỳ mã nào bên dưới ở màn hình khóa để mở ngay game Zero Caro ngụy trang.</div>
+              <div class="setting-label" style="margin-bottom: 8px;">Danh sách mã PIN mồi (Cờ Caro)</div>
               <form id="decoy-pin-form" class="row" style="align-items: stretch;">
                 <input id="decoy-pin-input" class="input" style="margin-bottom:0;" type="text" placeholder="VD: 1234, 0000..." required />
                 <button type="submit" class="btn btn-primary btn-sm" style="flex-shrink:0;">${icon('Plus', 15)}<span>Thêm mã mồi</span></button>
@@ -1478,8 +1473,7 @@ function renderModal() {
             </div>
 
             <div style="margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border);">
-              <div class="setting-label" style="margin-bottom: 4px;">Sao lưu &amp; Khôi phục</div>
-              <div class="setting-desc" style="margin-bottom: 8px;">Xuất toàn bộ dữ liệu hoặc khôi phục từ file .vault dự phòng.</div>
+              <div class="setting-label" style="margin-bottom: 8px;">Sao lưu &amp; Khôi phục</div>
               <div style="display:flex;flex-direction:column;gap:8px;">
                 <button type="button" class="btn btn-sm btn-block" id="settings-export-vault-btn">
                   ${icon('Download', 15)}<span>Xuất toàn bộ dữ liệu (.vault)</span>
@@ -1494,23 +1488,23 @@ function renderModal() {
             <div class="health-box">
               <div class="health-title">${icon('Activity', 16)}<span>Trạng thái hệ thống</span></div>
               <div class="health-item">
-                <span class="health-label">Chống chụp màn hình (FLAG_SECURE)</span>
+                <span class="health-label">Chống chụp màn hình</span>
                 <span class="health-val ${isNative ? 'health-ok' : 'health-warn'}">${isNative ? 'Đang bật' : 'Chỉ Android'}</span>
               </div>
               <div class="health-item">
-                <span class="health-label">Quyền ẩn ảnh gốc (All Files)</span>
+                <span class="health-label">Quyền ẩn ảnh gốc</span>
                 <span class="health-val ${!isNative ? 'health-warn' : (state.allFilesAccessGranted ? 'health-ok' : 'health-warn')}">${!isNative ? 'Chỉ Android' : (state.allFilesAccessGranted ? 'Đã cấp quyền' : 'Cần cấp quyền')}</span>
               </div>
               <div class="health-item">
-                <span class="health-label">Sinh trắc học (Biometric Keystore)</span>
+                <span class="health-label">Khóa vân tay</span>
                 <span class="health-val ${state.biometricHardwareReady && bioEnabled ? 'health-ok' : 'health-warn'}">${state.biometricHardwareReady ? (bioEnabled ? 'Sẵn sàng' : 'Chưa bật') : 'Không khả dụng'}</span>
               </div>
               <div class="health-item">
-                <span class="health-label">Thuật toán mã hóa</span>
+                <span class="health-label">Chuẩn mã hóa</span>
                 <span class="health-val health-ok">AES-256-GCM</span>
               </div>
               <div class="health-item">
-                <span class="health-label">Dung lượng lưu trữ / Phiên bản OTA</span>
+                <span class="health-label">Dung lượng / Phiên bản</span>
                 <span class="health-val">${totalUsed} • v${escapeHtml(otaVer)}</span>
               </div>
               <button type="button" class="btn btn-sm btn-block" id="verify-integrity-btn" style="margin-top: 10px;">
