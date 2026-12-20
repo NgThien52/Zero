@@ -35,8 +35,14 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Grant execute permission for gradlew
-        run: chmod +x android/gradlew
+      - name: Accept Android SDK licenses & grant gradlew permission
+        run: |
+          chmod +x android/gradlew
+          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+
+      - name: Build Debug APK
+        working-directory: android
+        run: ./gradlew assembleDebug --console=plain
 
       - name: Package bundle.zip and version.json for OTA Live Update
         run: |
@@ -54,10 +60,6 @@ jobs:
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
           publish_dir: ./ota-pages
-
-      - name: Build Debug APK
-        working-directory: android
-        run: ./gradlew assembleDebug
 
       - name: Upload APK to Artifacts
         uses: actions/upload-artifact@v4
