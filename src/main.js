@@ -765,7 +765,7 @@ function renderTrashView(category) {
         <div class="batch-bar" style="flex-direction:column;align-items:stretch;">
           <div style="font-size:0.8rem;font-weight:600;">Đã chọn ${selCount} mục</div>
           <div class="row-wrap">
-            <button class="btn btn-sm" id="trash-media-restore-sel">${icon('RotateCcw', 15)}<span>Khôi phục vào két</span></button>
+            <button class="btn btn-sm" id="trash-media-restore-sel">${icon('RotateCcw', 15)}<span>Khôi phục</span></button>
             <button class="btn btn-primary btn-sm" id="trash-media-gallery-sel">${icon('Eye', 15)}<span>Xóa &amp; Hiện lại ở Bộ sưu tập</span></button>
             <button class="btn btn-danger btn-sm" id="trash-media-purge-sel">${icon('Trash2', 15)}<span>Xóa vĩnh viễn</span></button>
           </div>
@@ -814,7 +814,7 @@ function renderTrashView(category) {
         </div>
         <div class="row-wrap">
           <button class="btn btn-sm" data-trash-restore="${category}:${item.id}">
-            ${icon('RotateCcw', 15)}<span>Khôi phục vào két</span>
+            ${icon('RotateCcw', 15)}<span>Khôi phục</span>
           </button>
           ${category === 'docs' ? `
             <button class="btn btn-primary btn-sm" data-trash-gallery="${category}:${item.id}">
@@ -1368,7 +1368,7 @@ function renderModal() {
       <div class="modal-backdrop">
         <div class="modal">
           <div class="modal-header">
-            <span class="modal-title">${icon('Settings', 18)}<span>Cài đặt bảo mật Zero</span></span>
+            <span class="modal-title">${icon('Settings', 18)}<span>Cài đặt</span></span>
             <button class="btn btn-sm btn-icon" id="close-modal" aria-label="Đóng">${icon('X', 16)}</button>
           </div>
 
@@ -1409,7 +1409,7 @@ function renderModal() {
             <div class="setting-row">
               <div>
                 <div class="setting-label">Quyền ẩn ảnh gốc khỏi Bộ sưu tập</div>
-                <div class="setting-desc">Cho phép Zero tự động ẩn tệp gốc vào vùng riêng tư khi nhập và khôi phục lại vị trí cũ khi xóa khỏi két</div>
+                <div class="setting-desc">Cho phép Zero tự động ẩn tệp gốc vào vùng riêng tư khi nhập và khôi phục lại vị trí cũ khi xóa khỏi Zero</div>
                 <div class="setting-desc" style="color: ${state.allFilesAccessGranted ? 'var(--success)' : 'var(--gold)'}; font-weight: 600; margin-top: 3px;">
                   ${state.allFilesAccessGranted ? 'Đã cấp quyền — Ẩn tức thì không cần hỏi lại' : 'Chưa cấp quyền — Sẽ hiện hộp thoại xác nhận của Android'}
                 </div>
@@ -1492,7 +1492,7 @@ function renderModal() {
             </div>
 
             <div class="health-box">
-              <div class="health-title">${icon('Activity', 16)}<span>Chẩn đoán bảo mật</span></div>
+              <div class="health-title">${icon('Activity', 16)}<span>Trạng thái hệ thống</span></div>
               <div class="health-item">
                 <span class="health-label">Chống chụp màn hình (FLAG_SECURE)</span>
                 <span class="health-val ${isNative ? 'health-ok' : 'health-warn'}">${isNative ? 'Đang bật' : 'Chỉ Android'}</span>
@@ -1510,7 +1510,7 @@ function renderModal() {
                 <span class="health-val health-ok">AES-256-GCM</span>
               </div>
               <div class="health-item">
-                <span class="health-label">Dung lượng két / Phiên bản OTA</span>
+                <span class="health-label">Dung lượng lưu trữ / Phiên bản OTA</span>
                 <span class="health-val">${totalUsed} • v${escapeHtml(otaVer)}</span>
               </div>
               <button type="button" class="btn btn-sm btn-block" id="verify-integrity-btn" style="margin-top: 10px;">
@@ -1735,7 +1735,6 @@ function render() {
         <div class="header-title"><img src="./zero-logo.png" alt="Zero" class="header-logo-img" /> Zero</div>
         <div class="header-actions">
           <button class="btn btn-sm btn-icon" id="settings-btn" aria-label="Cài đặt">${icon('Settings', 17)}</button>
-          <button class="btn btn-sm" id="backup-btn">${icon('Download', 16)}<span>Sao lưu</span></button>
           <button class="btn btn-danger btn-sm" id="lock-btn">${icon('Lock', 16)}<span>Khóa</span></button>
         </div>
       </header>
@@ -1767,10 +1766,6 @@ function render() {
 
 function bindEvents() {
   document.getElementById('lock-btn')?.addEventListener('click', () => lockVault('Đã khóa Zero.'));
-  document.getElementById('backup-btn')?.addEventListener('click', () => {
-    state.modal = { type: 'backup' };
-    render();
-  });
   document.getElementById('settings-btn')?.addEventListener('click', async () => {
     state.settingsLockType = state.meta?.lockType || 'password';
     const [access, bio] = await Promise.all([checkAllFilesAccess(), isBiometricAvailable()]);
@@ -2381,7 +2376,7 @@ function bindEvents() {
     state.vault.media.push(...restored);
     state.trashSelectedMedia.clear();
     await persistVault();
-    showToast(`Đã khôi phục ${restored.length} mục vào két.`);
+    showToast(`Đã khôi phục ${restored.length} mục.`);
     render();
   });
 
@@ -2445,7 +2440,7 @@ function bindEvents() {
       state.vault.trash[cat] = state.vault.trash[cat].filter((x) => x.id !== id);
       state.vault[cat].push(restored);
       await persistVault();
-      showToast('Đã khôi phục tệp vào két.');
+      showToast('Đã khôi phục tệp.');
       render();
     });
   });
@@ -2828,7 +2823,7 @@ function bindEvents() {
   document.getElementById('verify-integrity-btn')?.addEventListener('click', async () => {
     const allFiles = [...(state.vault.media || []), ...(state.vault.docs || [])];
     if (allFiles.length === 0) {
-      state.healthReport = 'Két hiện chưa có tệp đính kèm. Dữ liệu văn bản an toàn 100%.';
+      state.healthReport = 'Hiện chưa có tệp đính kèm. Dữ liệu văn bản an toàn 100%.';
       render();
       return;
     }

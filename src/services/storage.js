@@ -211,7 +211,7 @@ export async function saveDecoyData(key, decoyObj) {
       localStorage.setItem(DECOY_DATA_FILE, json);
     }
   } catch (err) {
-    throw new Error(`Không thể lưu dữ liệu két mồi (${DECOY_DATA_FILE}): ${formatError(err)}`);
+    throw new Error(`Không thể lưu dữ liệu phụ (${DECOY_DATA_FILE}): ${formatError(err)}`);
   }
 }
 
