@@ -1,4 +1,4 @@
-import { Capacitor } from '@capacitor/core';
+import { Capacitor, CapacitorHttp } from '@capacitor/core';
 import { CapacitorUpdater } from '@capgo/capacitor-updater';
 
 const OTA_VERSION_KEY = 'zero_ota_version';
@@ -23,8 +23,24 @@ export function getApkDownloadUrl(manifest = null) {
   return manifest?.apkUrl || DEFAULT_APK_URL;
 }
 
+async function fetchVersionManifest() {
+  const url = `${VERSION_URL}?t=${Date.now()}`;
+  if (Capacitor.isNativePlatform()) {
+    const response = await CapacitorHttp.get({ url });
+    if (response.status < 200 || response.status >= 300) {
+      throw new Error(`HTTP ${response.status}`);
+    }
+    return typeof response.data === 'string' ? JSON.parse(response.data) : response.data;
+  }
+  const res = await fetch(url);
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status}`);
+  }
+  return res.json();
+}
+
 /**
- * Check GitHub Pages version.json for a newer bundle.zip, download, and apply immediately.
+ * Check GitHub Pages version.json for a newer bundle.zip, download, set, and reload immediately.
  */
 export async function checkAndApplyOtaUpdate(isManual = false, onStatus = null, onToast = null) {
   const report = (msg) => {
@@ -48,18 +64,7 @@ export async function checkAndApplyOtaUpdate(isManual = false, onStatus = null, 
   try {
     if (isManual) report('Đang kiểm tra...');
 
-    const res = await fetch(`${VERSION_URL}?t=${Date.now()}`, {
-      cache: 'no-store',
-      headers: { 'Cache-Control': 'no-cache' }
-    });
-
-    if (!res.ok) {
-      const msg = 'Không thể kiểm tra phiên bản mới.';
-      if (isManual) report(msg);
-      return { updated: false, message: msg, apkUrl: DEFAULT_APK_URL };
-    }
-
-    const data = await res.json();
+    const data = await fetchVersionManifest();
     const apkUrl = getApkDownloadUrl(data);
     const remoteVersion = Number(data?.version || 0);
     const currentOtaVersion = Number(localStorage.getItem(OTA_VERSION_KEY) || '0');
@@ -85,13 +90,11 @@ export async function checkAndApplyOtaUpdate(isManual = false, onStatus = null, 
     toast(applyingMsg);
 
     await CapacitorUpdater.set(version);
-    setTimeout(() => {
-      try {
-        window.location.reload();
-      } catch {
-        // Already reloaded by CapacitorUpdater.set
-      }
-    }, 500);
+    try {
+      await CapacitorUpdater.reload();
+    } catch {
+      window.location.reload();
+    }
 
     return { updated: true, message: `Đã cập nhật bản mới (v${remoteVersion})!`, apkUrl, version: String(remoteVersion) };
   } catch (err) {
