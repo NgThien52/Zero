@@ -32,7 +32,7 @@ import {
   tryDeleteOriginalFile,
   writeMeta
 } from './services/storage.js';
-import { checkForOtaUpdate, initOtaUpdater } from './services/updater.js';
+import { checkForUpdate, getApkDownloadUrl, initOtaUpdater } from './services/updater.js';
 
 const AUTO_LOCK_MS = 2 * 60 * 1000; // 2 minutes
 const CLIPBOARD_CLEAR_MS = 30 * 1000; // 30 seconds
@@ -322,16 +322,22 @@ async function unlockWithSecret(secret, meta) {
 }
 
 async function triggerBiometricUnlock(meta) {
-  const autoExit = meta.autoExitOnFail !== false;
+  if (!meta) return;
   try {
-    const secret = await authenticateWithBiometric();
-    await unlockWithSecret(secret, meta);
-  } catch {
-    if (autoExit) {
-      exitAppImmediately();
-    } else {
-      showToast('Xác thực vân tay thất bại.');
+    const result = await authenticateWithBiometric();
+    if (result?.ok && result.secret) {
+      await unlockWithSecret(result.secret, meta);
+      return;
     }
+    const pwInput = document.getElementById('master-pw');
+    if (pwInput) pwInput.focus();
+    if (result?.reason && !result.cancelled) {
+      showToast(result.reason);
+    }
+  } catch (err) {
+    const pwInput = document.getElementById('master-pw');
+    if (pwInput) pwInput.focus();
+    showToast('Vui lòng nhập PIN / Mật khẩu để mở khóa.');
   }
 }
 
@@ -399,12 +405,17 @@ async function renderAuthScreen() {
         ` : ''}
 
         ${!isSetup ? `
-          <div style="margin-top: 14px; text-align: center;">
+          <div style="margin-top: 14px; text-align: center; display: flex; flex-direction: column; gap: 8px; align-items: center;">
             <label class="btn btn-sm" style="cursor: pointer;">
               ${icon('Upload', 16)}
               <span>Khôi phục từ file .vault</span>
               <input type="file" id="auth-restore-input" accept=".vault,application/json" style="display:none;" />
             </label>
+            <button type="button" class="btn btn-sm" id="auth-check-update-btn">
+              ${icon('RefreshCw', 15)}
+              <span>Kiểm tra cập nhật</span>
+            </button>
+            <div id="auth-update-status" class="card-sub" style="min-height: 16px;"></div>
           </div>
         ` : ''}
       </div>
@@ -499,7 +510,17 @@ async function renderAuthScreen() {
   });
 
   document.getElementById('biometric-unlock-btn')?.addEventListener('click', () => {
-    triggerBiometricUnlock(meta);
+    if (meta) triggerBiometricUnlock(meta);
+  });
+
+  document.getElementById('auth-check-update-btn')?.addEventListener('click', async () => {
+    const statusEl = document.getElementById('auth-update-status');
+    const res = await checkForUpdate(true, (msg) => {
+      if (statusEl) statusEl.textContent = msg;
+    });
+    if (statusEl && res?.message) {
+      statusEl.innerHTML = `${escapeHtml(res.message)} · <a href="${escapeHtml(res.apkUrl || getApkDownloadUrl())}" target="_blank" rel="noopener" style="color:var(--gold);text-decoration:none;font-weight:600;">Tải APK</a>`;
+    }
   });
 
   const restoreInput = document.getElementById('auth-restore-input');
@@ -922,9 +943,13 @@ function renderModal() {
           </div>
 
           <div style="margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border);">
-            <button type="button" class="btn btn-block" id="check-ota-btn" style="margin-bottom: 12px;">
-              ${icon('RefreshCw', 16)}<span>Kiểm tra cập nhật nóng (OTA)</span>
+            <button type="button" class="btn btn-block" id="check-ota-btn" style="margin-bottom: 8px;">
+              ${icon('RefreshCw', 16)}<span>Kiểm tra cập nhật</span>
             </button>
+            <div id="ota-status-text" class="card-sub" style="text-align: center; margin-bottom: 8px;"></div>
+            <a class="btn btn-sm btn-block" href="${escapeHtml(getApkDownloadUrl())}" target="_blank" rel="noopener" style="text-decoration: none; margin-bottom: 12px;">
+              ${icon('Download', 15)}<span>Tải file app-debug.apk mới nhất</span>
+            </a>
           </div>
 
           <div style="padding-top: 12px; border-top: 1px solid var(--border);">
@@ -1597,9 +1622,12 @@ function bindEvents() {
   });
 
   document.getElementById('check-ota-btn')?.addEventListener('click', async () => {
-    showToast('Đang kiểm tra bản cập nhật mới...', 4000);
-    const res = await checkForOtaUpdate(false);
-    showToast(res.message || 'Hoàn tất kiểm tra cập nhật.');
+    const statusEl = document.getElementById('ota-status-text');
+    const res = await checkForUpdate(true, (msg) => {
+      if (statusEl) statusEl.textContent = msg;
+    });
+    if (statusEl && res?.message) statusEl.textContent = res.message;
+    showToast(res?.message || 'Hoàn tất kiểm tra cập nhật.');
   });
 
   document.querySelectorAll('[data-settings-lock]').forEach((btn) => {
@@ -1675,6 +1703,6 @@ function bindEvents() {
 }
 
 initOtaUpdater().then(() => {
-  checkForOtaUpdate(true);
+  checkForUpdate(false);
 });
 render();

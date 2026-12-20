@@ -17,9 +17,10 @@ export async function isBiometricAvailable() {
 }
 
 export async function saveBiometricSecret(secret) {
+  if (!secret) throw new Error('Không có mật khẩu/PIN để lưu.');
   await NativeBiometric.setCredentials({
     username: BIOMETRIC_USER,
-    password: secret,
+    password: String(secret),
     server: BIOMETRIC_SERVER
   });
 }
@@ -34,15 +35,34 @@ export async function clearBiometricSecret() {
 }
 
 export async function authenticateWithBiometric() {
-  await NativeBiometric.verifyIdentity({
-    reason: 'Xác thực vân tay để mở khóa Zero',
-    title: 'Mở khóa Zero',
-    subtitle: 'Quét vân tay để truy cập dữ liệu',
-    negativeButtonText: 'Hủy'
-  });
-  const creds = await NativeBiometric.getCredentials({ server: BIOMETRIC_SERVER });
-  if (!creds?.password) {
-    throw new Error('Không tìm thấy thông tin xác thực vân tay.');
+  if (!Capacitor.isNativePlatform()) {
+    return { ok: false, cancelled: true, reason: 'Chỉ hỗ trợ trên thiết bị Android.' };
   }
-  return creds.password;
+  try {
+    const avail = await isBiometricAvailable();
+    if (!avail.available) {
+      return { ok: false, cancelled: false, reason: avail.reason || 'Sinh trắc học không khả dụng.' };
+    }
+
+    await NativeBiometric.verifyIdentity({
+      reason: 'Xác thực vân tay để mở khóa Zero',
+      title: 'Mở khóa Zero',
+      subtitle: 'Quét vân tay hoặc chọn nhập PIN / Mật khẩu',
+      negativeButtonText: 'Dùng PIN / Mật khẩu'
+    });
+
+    const creds = await NativeBiometric.getCredentials({ server: BIOMETRIC_SERVER });
+    if (!creds?.password) {
+      return { ok: false, cancelled: false, reason: 'Chưa lưu thông tin vân tay. Vui lòng nhập PIN/Mật khẩu.' };
+    }
+    return { ok: true, secret: creds.password };
+  } catch (err) {
+    const msg = String(err?.message || err || '');
+    const cancelled = /cancel|negative|user|dismiss|abort/i.test(msg);
+    return {
+      ok: false,
+      cancelled,
+      reason: cancelled ? 'Đã chuyển sang nhập PIN / Mật khẩu.' : 'Không thể xác thực vân tay. Vui lòng nhập PIN / Mật khẩu.'
+    };
+  }
 }
