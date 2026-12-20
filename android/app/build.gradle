@@ -7,8 +7,9 @@ android {
         applicationId "com.ketsat.baomat"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 1
-        versionName "1.0"
+        def buildNumber = System.getenv("GITHUB_RUN_NUMBER")?.toInteger() ?: 1
+        versionCode buildNumber
+        versionName "1.0.${buildNumber}"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
@@ -18,27 +19,20 @@ android {
     }
     signingConfigs {
         release {
-            def ksFile = file('release.keystore')
-            if (ksFile.exists()) {
-                storeFile ksFile
-                storePassword System.getenv("KEYSTORE_PASSWORD") ?: 'zero_keystore_pass'
-                keyAlias System.getenv("KEY_ALIAS") ?: 'zero_key'
-                keyPassword System.getenv("KEY_PASSWORD") ?: 'zero_keystore_pass'
-            }
+            storeFile file("release.keystore")
+            storePassword System.getenv("KEYSTORE_PASSWORD") ?: 'zero_keystore_pass'
+            keyAlias System.getenv("KEY_ALIAS") ?: 'zero_key'
+            keyPassword System.getenv("KEY_PASSWORD") ?: 'zero_keystore_pass'
         }
     }
     buildTypes {
         debug {
-            if (file('release.keystore').exists()) {
-                signingConfig signingConfigs.release
-            }
+            signingConfig signingConfigs.release
         }
         release {
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
-            if (file('release.keystore').exists()) {
-                signingConfig signingConfigs.release
-            }
+            signingConfig signingConfigs.release
         }
     }
 }

@@ -38,8 +38,22 @@ jobs:
       - name: Grant execute permission for gradlew
         run: chmod +x android/gradlew
 
-      - name: Package dist.zip for OTA Live Update
-        run: cd dist && zip -r ../dist.zip .
+      - name: Package bundle.zip and version.json for OTA Live Update
+        run: |
+          mkdir -p ota-pages
+          (cd dist && zip -r ../ota-pages/bundle.zip .)
+          cat <<EOF > ota-pages/version.json
+          {
+            "version": "${{ github.run_number }}",
+            "url": "https://ngthien52.github.io/Zero/bundle.zip"
+          }
+          EOF
+
+      - name: Deploy OTA bundle to GitHub Pages (gh-pages)
+        uses: peaceiris/actions-gh-pages@v4
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_dir: ./ota-pages
 
       - name: Build Debug APK
         working-directory: android
@@ -55,8 +69,8 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest
-          name: KetSatApp Latest
+          name: Zero Latest
           make_latest: true
           files: |
             android/app/build/outputs/apk/debug/app-debug.apk
-            dist.zip
+            ota-pages/bundle.zip

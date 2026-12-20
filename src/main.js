@@ -17,6 +17,7 @@ import {
   unwrapDEK,
   wrapDEK
 } from './services/crypto.js';
+import { icon } from './services/icons.js';
 import {
   deleteEncryptedFile,
   exportFileToDownloads,
@@ -101,9 +102,6 @@ function validateSecret(secret, lockType) {
   return null;
 }
 
-/**
- * Exit app completely on native Android/iOS; lock/blank fallback on web.
- */
 function exitAppImmediately() {
   try {
     if (Capacitor.isNativePlatform()) {
@@ -135,6 +133,7 @@ const state = {
   biometricAutoTriggered: false,
   setupLockType: 'password',
   settingsLockType: 'password',
+  revealedPasswordIds: new Set(),
   selectionMode: false,
   selectedMediaIds: new Set(),
   lightbox: null,
@@ -207,6 +206,7 @@ function lockVault(reason = '') {
   state.isLegacyKey = false;
   state.currentSecret = null;
   state.vault = { passwords: [], notes: [], media: [], docs: [] };
+  state.revealedPasswordIds.clear();
   state.selectionMode = false;
   state.selectedMediaIds = new Set();
   state.lightbox = null;
@@ -293,9 +293,6 @@ async function persistVault() {
   await saveVaultData(state.key, state.vault);
 }
 
-/**
- * Unlock vault with a password/PIN secret against meta.
- */
 async function unlockWithSecret(secret, meta) {
   const salt = new Uint8Array(base64ToArrayBuffer(meta.salt));
   const kek = await deriveKey(secret, salt);
@@ -366,14 +363,19 @@ async function renderAuthScreen() {
         ` : ''}
 
         <form id="auth-form">
-          <input
-            id="master-pw"
-            class="input ${isPin ? 'pin-input' : ''}"
-            type="password"
-            ${isPin ? 'inputmode="numeric" pattern="\\d{4,6}" maxlength="6" placeholder="••••"' : 'placeholder="Master Password"'}
-            required
-            autocomplete="current-password"
-          />
+          <div class="input-wrap">
+            <input
+              id="master-pw"
+              class="input ${isPin ? 'pin-input' : ''}"
+              type="password"
+              ${isPin ? 'inputmode="numeric" pattern="\\d{4,6}" maxlength="6" placeholder="••••"' : 'placeholder="Master Password"'}
+              required
+              autocomplete="current-password"
+            />
+            <button type="button" class="input-eye-btn" id="toggle-master-pw-eye" aria-label="Hiện/Ẩn">
+              ${icon('Eye', 17)}
+            </button>
+          </div>
           ${isSetup ? `
             <input
               id="master-pw-confirm"
@@ -384,20 +386,23 @@ async function renderAuthScreen() {
             />
           ` : ''}
           <button type="submit" class="btn btn-primary btn-block" id="auth-submit">
-            ${isSetup ? 'Tạo Zero' : 'Mở Khóa'}
+            ${icon('Lock', 17)}
+            <span>${isSetup ? 'Tạo Zero' : 'Mở Khóa'}</span>
           </button>
         </form>
 
         ${biometricEnabled ? `
           <button type="button" class="btn btn-block" id="biometric-unlock-btn" style="margin-top: 10px;">
-            👆 Quét vân tay để mở khóa
+            ${icon('Fingerprint', 18)}
+            <span>Quét vân tay để mở khóa</span>
           </button>
         ` : ''}
 
         ${!isSetup ? `
           <div style="margin-top: 14px; text-align: center;">
             <label class="btn btn-sm" style="cursor: pointer;">
-              📥 Khôi phục từ file .vault
+              ${icon('Upload', 16)}
+              <span>Khôi phục từ file .vault</span>
               <input type="file" id="auth-restore-input" accept=".vault,application/json" style="display:none;" />
             </label>
           </div>
@@ -405,6 +410,15 @@ async function renderAuthScreen() {
       </div>
     </div>
   `;
+
+  document.getElementById('toggle-master-pw-eye')?.addEventListener('click', (e) => {
+    const input = document.getElementById('master-pw');
+    const btn = e.currentTarget;
+    if (!input) return;
+    const show = input.type === 'password';
+    input.type = show ? 'text' : 'password';
+    btn.innerHTML = icon(show ? 'EyeOff' : 'Eye', 17);
+  });
 
   if (isSetup) {
     document.querySelectorAll('[data-setup-type]').forEach((btn) => {
@@ -433,7 +447,7 @@ async function renderAuthScreen() {
         return;
       }
       btn.disabled = true;
-      btn.textContent = 'Đang khởi tạo...';
+      btn.innerHTML = `<span>Đang khởi tạo...</span>`;
       try {
         const salt = generateSalt();
         const kek = await deriveKey(secret, salt);
@@ -465,11 +479,11 @@ async function renderAuthScreen() {
       } catch (err) {
         showToast('Lỗi khởi tạo: ' + (err?.message || String(err)), 6000);
         btn.disabled = false;
-        btn.textContent = 'Tạo Zero';
+        btn.innerHTML = `${icon('Lock', 17)}<span>Tạo Zero</span>`;
       }
     } else {
       btn.disabled = true;
-      btn.textContent = 'Đang giải mã...';
+      btn.innerHTML = `<span>Đang giải mã...</span>`;
       try {
         await unlockWithSecret(secret, meta);
       } catch {
@@ -479,7 +493,7 @@ async function renderAuthScreen() {
         }
         showToast(isPin ? 'Sai mã PIN.' : 'Sai Master Password.');
         btn.disabled = false;
-        btn.textContent = 'Mở Khóa';
+        btn.innerHTML = `${icon('Lock', 17)}<span>Mở Khóa</span>`;
       }
     }
   });
@@ -505,7 +519,6 @@ async function renderAuthScreen() {
     });
   }
 
-  // Auto-trigger biometric prompt once when opening the app if enabled
   if (biometricEnabled && !state.biometricAutoTriggered) {
     state.biometricAutoTriggered = true;
     setTimeout(() => {
@@ -521,24 +534,29 @@ function renderPasswordsTab() {
   return `
     <div class="toolbar">
       <strong>Mật khẩu (${list.length})</strong>
-      <button class="btn btn-primary btn-sm" id="add-pw-btn">+ Thêm mới</button>
+      <button class="btn btn-primary btn-sm" id="add-pw-btn">${icon('Plus', 16)}<span>Thêm mới</span></button>
     </div>
     ${list.length === 0 ? '<div class="empty-state">Chưa có mật khẩu nào được lưu.</div>' : ''}
-    ${list.map((item) => `
-      <div class="card">
-        <div class="card-header">
-          <div>
-            <div class="card-title">${escapeHtml(item.title)}</div>
-            <div class="card-sub">${escapeHtml(item.username)}</div>
+    ${list.map((item) => {
+      const isRevealed = state.revealedPasswordIds.has(item.id);
+      return `
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <div class="card-title">${escapeHtml(item.title)}</div>
+              <div class="card-sub">${escapeHtml(item.username)}</div>
+            </div>
+            <button class="btn btn-danger btn-sm btn-icon" data-del-pw="${item.id}" aria-label="Xóa">${icon('Trash2', 16)}</button>
           </div>
-          <button class="btn btn-danger btn-sm" data-del-pw="${item.id}">Xóa</button>
+          ${isRevealed ? `<div class="pw-reveal-box"><span>${escapeHtml(item.password)}</span></div>` : ''}
+          <div class="row-wrap">
+            <button class="btn btn-sm" data-toggle-pw="${item.id}">${icon(isRevealed ? 'EyeOff' : 'Eye', 16)}<span>${isRevealed ? 'Ẩn' : 'Xem'}</span></button>
+            <button class="btn btn-sm" data-copy-user="${item.id}">${icon('Copy', 16)}<span>Copy TK</span></button>
+            <button class="btn btn-primary btn-sm" data-copy-pw="${item.id}">${icon('Copy', 16)}<span>Copy MK (30s)</span></button>
+          </div>
         </div>
-        <div class="row-wrap">
-          <button class="btn btn-sm" data-copy-user="${item.id}">Copy TK</button>
-          <button class="btn btn-primary btn-sm" data-copy-pw="${item.id}">Copy MK (30s)</button>
-        </div>
-      </div>
-    `).join('')}
+      `;
+    }).join('')}
   `;
 }
 
@@ -547,14 +565,14 @@ function renderNotesTab() {
   return `
     <div class="toolbar">
       <strong>Ghi chú mật (${list.length})</strong>
-      <button class="btn btn-primary btn-sm" id="add-note-btn">+ Thêm mới</button>
+      <button class="btn btn-primary btn-sm" id="add-note-btn">${icon('Plus', 16)}<span>Thêm mới</span></button>
     </div>
     ${list.length === 0 ? '<div class="empty-state">Chưa có ghi chú nào.</div>' : ''}
     ${list.map((item) => `
       <div class="card">
         <div class="card-header">
           <div class="card-title">${escapeHtml(item.title)}</div>
-          <button class="btn btn-danger btn-sm" data-del-note="${item.id}">Xóa</button>
+          <button class="btn btn-danger btn-sm btn-icon" data-del-note="${item.id}" aria-label="Xóa">${icon('Trash2', 16)}</button>
         </div>
         <div class="card-sub" style="white-space: pre-wrap;">${escapeHtml(item.content)}</div>
       </div>
@@ -566,13 +584,18 @@ function renderMediaCellInner(item, cached) {
   const { mime } = resolveFileInfo({ name: item.name, type: item.mime }, 'media');
   const isSelected = state.selectedMediaIds.has(item.id);
   const checkHtml = state.selectionMode
-    ? `<div class="media-select-check">${isSelected ? '✓' : ''}</div>`
+    ? `<div class="media-select-check">${isSelected ? icon('Check', 14) : ''}</div>`
     : '';
 
   if (!cached) {
+    const placeholderIcon = mime.startsWith('video/')
+      ? icon('Film', 22)
+      : mime.startsWith('audio/')
+        ? icon('Music', 22)
+        : icon('Image', 22);
     return `
       <div class="media-thumb-placeholder">
-        <span>${mime.startsWith('video/') ? '🎬' : mime.startsWith('audio/') ? '🎵' : '🖼️'}</span>
+        ${placeholderIcon}
         <span>Đang tải...</span>
       </div>
       ${checkHtml}
@@ -585,13 +608,13 @@ function renderMediaCellInner(item, cached) {
   if (mime.startsWith('video/')) {
     return `
       <video class="media-thumb" src="${cached.url}#t=0.1" muted playsinline preload="metadata" data-video-thumb="${item.id}"></video>
-      <div class="media-video-badge" data-video-badge="${item.id}">▶${cached.duration ? ' ' + cached.duration : ''}</div>
+      <div class="media-video-badge" data-video-badge="${item.id}">${icon('Play', 11)}${cached.duration ? '<span>' + cached.duration + '</span>' : ''}</div>
       ${checkHtml}
     `;
   }
   return `
     <div class="media-thumb-placeholder">
-      <span style="font-size:1.6rem;">🎵</span>
+      ${icon('Music', 24)}
       <span>${escapeHtml(item.name)}</span>
     </div>
     ${checkHtml}
@@ -629,7 +652,7 @@ function hydrateMediaThumbnails() {
               if (dur) {
                 cached.duration = dur;
                 const badge = cell.querySelector(`[data-video-badge="${item.id}"]`);
-                if (badge) badge.textContent = `▶ ${dur}`;
+                if (badge) badge.innerHTML = `${icon('Play', 11)}<span>${dur}</span>`;
               }
             }, { once: true });
           }
@@ -652,14 +675,15 @@ function renderMediaTab() {
       <div class="row">
         ${list.length > 0 ? `
           <button class="btn btn-sm" id="toggle-select-media-btn">
-            ${state.selectionMode ? 'Xong' : 'Chọn'}
+            ${icon('CheckSquare', 16)}
+            <span>${state.selectionMode ? 'Xong' : 'Chọn'}</span>
           </button>
         ` : ''}
         ${isNative ? `
-          <button class="btn btn-primary btn-sm" id="native-add-media-btn">+ Nhập Media</button>
+          <button class="btn btn-primary btn-sm" id="native-add-media-btn">${icon('Plus', 16)}<span>Nhập Media</span></button>
         ` : `
           <label class="btn btn-primary btn-sm" style="cursor:pointer;">
-            + Nhập Media
+            ${icon('Plus', 16)}<span>Nhập Media</span>
             <input type="file" id="add-media-input" accept="image/*,video/*,audio/*,.jpg,.jpeg,.png,.webp,.heic,.gif,.mp4,.mov,.mkv,.mp3,.m4a,.wav" multiple style="display:none;" />
           </label>
         `}
@@ -671,8 +695,8 @@ function renderMediaTab() {
         <span style="font-size:0.82rem;font-weight:600;">Đã chọn ${selectedCount}</span>
         <div class="row">
           <button class="btn btn-sm" id="batch-select-all-btn">${selectedCount === list.length ? 'Bỏ chọn' : 'Tất cả'}</button>
-          <button class="btn btn-primary btn-sm" id="batch-export-btn" ${selectedCount === 0 ? 'disabled' : ''}>Xuất (${selectedCount})</button>
-          <button class="btn btn-danger btn-sm" id="batch-delete-btn" ${selectedCount === 0 ? 'disabled' : ''}>Xóa (${selectedCount})</button>
+          <button class="btn btn-primary btn-sm" id="batch-export-btn" ${selectedCount === 0 ? 'disabled' : ''}>${icon('Download', 15)}<span>Xuất (${selectedCount})</span></button>
+          <button class="btn btn-danger btn-sm" id="batch-delete-btn" ${selectedCount === 0 ? 'disabled' : ''}>${icon('Trash2', 15)}<span>Xóa (${selectedCount})</span></button>
         </div>
       </div>
     ` : ''}
@@ -712,7 +736,7 @@ function renderLightbox() {
     } else if (mime.startsWith('audio/')) {
       mediaEl = `
         <div style="width:90%;max-width:420px;text-align:center;color:#fff;">
-          <div style="font-size:3rem;margin-bottom:14px;">🎵</div>
+          <div style="margin-bottom:14px;color:var(--gold);">${icon('Music', 48)}</div>
           <audio style="width:100%;" src="${cached.url}" controls autoplay></audio>
         </div>
       `;
@@ -724,18 +748,18 @@ function renderLightbox() {
   return `
     <div class="lightbox" id="lightbox-root">
       <div class="lightbox-top">
-        <button class="btn btn-sm" id="lb-close-btn">✕</button>
+        <button class="btn btn-sm btn-icon" id="lb-close-btn" aria-label="Đóng">${icon('X', 18)}</button>
         <div class="lightbox-title">${escapeHtml(item.name)}</div>
         <div class="lightbox-counter">${idx + 1} / ${list.length}</div>
       </div>
       <div class="lightbox-stage" id="lb-stage">
-        ${idx > 0 ? '<button class="lightbox-nav prev" id="lb-prev-btn">‹</button>' : ''}
+        ${idx > 0 ? `<button class="lightbox-nav prev" id="lb-prev-btn" aria-label="Trước">${icon('ChevronLeft', 22)}</button>` : ''}
         ${mediaEl}
-        ${idx < list.length - 1 ? '<button class="lightbox-nav next" id="lb-next-btn">›</button>' : ''}
+        ${idx < list.length - 1 ? `<button class="lightbox-nav next" id="lb-next-btn" aria-label="Tiếp">${icon('ChevronRight', 22)}</button>` : ''}
       </div>
       <div class="lightbox-bottom">
-        <button class="lightbox-action-btn" id="lb-export-btn">⬇ Xuất ra Download</button>
-        <button class="lightbox-action-btn danger" id="lb-delete-btn">🗑 Xóa khỏi Zero</button>
+        <button class="lightbox-action-btn" id="lb-export-btn">${icon('Download', 17)}<span>Xuất ra Download</span></button>
+        <button class="lightbox-action-btn danger" id="lb-delete-btn">${icon('Trash2', 17)}<span>Xóa khỏi Zero</span></button>
       </div>
     </div>
   `;
@@ -748,10 +772,10 @@ function renderDocsTab() {
     <div class="toolbar">
       <strong>Tài liệu (${list.length})</strong>
       ${isNative ? `
-        <button class="btn btn-primary btn-sm" id="native-add-doc-btn">+ Nhập Tài liệu</button>
+        <button class="btn btn-primary btn-sm" id="native-add-doc-btn">${icon('Plus', 16)}<span>Nhập Tài liệu</span></button>
       ` : `
         <label class="btn btn-primary btn-sm" style="cursor:pointer;">
-          + Nhập Tài liệu
+          ${icon('Plus', 16)}<span>Nhập Tài liệu</span>
           <input type="file" id="add-doc-input" multiple style="display:none;" />
         </label>
       `}
@@ -764,10 +788,10 @@ function renderDocsTab() {
             <div class="card-title">${escapeHtml(item.name)}</div>
             <div class="card-sub">${escapeHtml(item.mime || 'Tệp tin')} • ${formatSize(item.size)}</div>
           </div>
-          <button class="btn btn-danger btn-sm" data-del-file="docs:${item.id}">Xóa</button>
+          <button class="btn btn-danger btn-sm btn-icon" data-del-file="docs:${item.id}" aria-label="Xóa">${icon('Trash2', 16)}</button>
         </div>
         <div class="row-wrap">
-          <button class="btn btn-primary btn-sm" data-export-file="docs:${item.id}">Xuất ra Download</button>
+          <button class="btn btn-primary btn-sm" data-export-file="docs:${item.id}">${icon('Download', 16)}<span>Xuất ra Download</span></button>
         </div>
       </div>
     `).join('')}
@@ -781,8 +805,8 @@ function renderModal() {
       <div class="modal-backdrop">
         <div class="modal">
           <div class="modal-header">
-            <strong style="color: var(--danger);">⚠️ ${escapeHtml(state.modal.title)}</strong>
-            <button class="btn btn-sm" id="close-modal">✕</button>
+            <span class="modal-title" style="color: #F87171;">${icon('AlertTriangle', 18)}<span>${escapeHtml(state.modal.title)}</span></span>
+            <button class="btn btn-sm btn-icon" id="close-modal" aria-label="Đóng">${icon('X', 16)}</button>
           </div>
           <div class="card-sub" style="white-space: pre-wrap; margin-bottom: 14px; color: var(--text);">${escapeHtml(state.modal.detail)}</div>
           <button class="btn btn-primary btn-block" id="close-modal-ok">Đóng</button>
@@ -796,16 +820,16 @@ function renderModal() {
         <div class="modal">
           <div class="modal-header">
             <strong>Thêm tài khoản</strong>
-            <button class="btn btn-sm" id="close-modal">✕</button>
+            <button class="btn btn-sm btn-icon" id="close-modal" aria-label="Đóng">${icon('X', 16)}</button>
           </div>
           <form id="pw-form">
             <input class="input" id="pw-title" placeholder="Tên dịch vụ (VD: Gmail, Facebook)" required />
             <input class="input" id="pw-user" placeholder="Tên đăng nhập / Email" required />
             <div class="row" style="margin-bottom: 10px;">
               <input class="input" id="pw-pass" style="margin-bottom:0;" placeholder="Mật khẩu" required />
-              <button type="button" class="btn btn-sm" id="gen-pw-btn">🎲 Tạo mạnh</button>
+              <button type="button" class="btn btn-sm" id="gen-pw-btn">${icon('Dices', 16)}<span>Tạo mạnh</span></button>
             </div>
-            <button type="submit" class="btn btn-primary btn-block">Lưu vào Zero</button>
+            <button type="submit" class="btn btn-primary btn-block">${icon('Check', 16)}<span>Lưu vào Zero</span></button>
           </form>
         </div>
       </div>
@@ -817,37 +841,13 @@ function renderModal() {
         <div class="modal">
           <div class="modal-header">
             <strong>Thêm ghi chú mật</strong>
-            <button class="btn btn-sm" id="close-modal">✕</button>
+            <button class="btn btn-sm btn-icon" id="close-modal" aria-label="Đóng">${icon('X', 16)}</button>
           </div>
           <form id="note-form">
             <input class="input" id="note-title" placeholder="Tiêu đề ghi chú" required />
             <textarea class="textarea" id="note-content" placeholder="Nội dung bí mật..." required></textarea>
-            <button type="submit" class="btn btn-primary btn-block">Lưu ghi chú</button>
+            <button type="submit" class="btn btn-primary btn-block">${icon('Check', 16)}<span>Lưu ghi chú</span></button>
           </form>
-        </div>
-      </div>
-    `;
-  }
-  if (state.modal.type === 'view-media') {
-    const { name, mime, url } = state.modal;
-    let viewer = '';
-    if (mime.startsWith('image/')) {
-      viewer = `<img class="media-preview" src="${url}" alt="${escapeHtml(name)}" />`;
-    } else if (mime.startsWith('video/')) {
-      viewer = `<video class="media-preview" src="${url}" controls autoplay></video>`;
-    } else if (mime.startsWith('audio/')) {
-      viewer = `<audio style="width:100%;" src="${url}" controls autoplay></audio>`;
-    } else {
-      viewer = `<p>Không hỗ trợ xem trực tiếp định dạng này (${escapeHtml(mime)}).</p>`;
-    }
-    return `
-      <div class="modal-backdrop">
-        <div class="modal">
-          <div class="modal-header">
-            <strong style="word-break:break-all;">${escapeHtml(name)}</strong>
-            <button class="btn btn-sm" id="close-modal">✕</button>
-          </div>
-          ${viewer}
         </div>
       </div>
     `;
@@ -858,16 +858,16 @@ function renderModal() {
         <div class="modal">
           <div class="modal-header">
             <strong>Sao lưu & Khôi phục (.vault)</strong>
-            <button class="btn btn-sm" id="close-modal">✕</button>
+            <button class="btn btn-sm btn-icon" id="close-modal" aria-label="Đóng">${icon('X', 16)}</button>
           </div>
           <p class="card-sub" style="margin-bottom: 14px;">
             Xuất toàn bộ mật khẩu, ghi chú và các file mã hóa (.enc) của Zero thành 1 file <code>.vault</code> duy nhất để dự phòng.
           </p>
           <button class="btn btn-primary btn-block" id="export-vault-btn" style="margin-bottom: 10px;">
-            📤 Xuất toàn bộ dữ liệu Zero (.vault)
+            ${icon('Download', 17)}<span>Xuất toàn bộ dữ liệu Zero (.vault)</span>
           </button>
           <label class="btn btn-block" style="cursor:pointer;">
-            📥 Nhập file .vault dự phòng
+            ${icon('Upload', 17)}<span>Nhập file .vault dự phòng</span>
             <input type="file" id="import-vault-input" accept=".vault,application/json" style="display:none;" />
           </label>
         </div>
@@ -884,8 +884,8 @@ function renderModal() {
       <div class="modal-backdrop">
         <div class="modal">
           <div class="modal-header">
-            <strong>⚙️ Cài đặt bảo mật Zero</strong>
-            <button class="btn btn-sm" id="close-modal">✕</button>
+            <span class="modal-title">${icon('Settings', 18)}<span>Cài đặt bảo mật Zero</span></span>
+            <button class="btn btn-sm btn-icon" id="close-modal" aria-label="Đóng">${icon('X', 16)}</button>
           </div>
 
           <div class="setting-row">
@@ -923,7 +923,7 @@ function renderModal() {
 
           <div style="margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border);">
             <button type="button" class="btn btn-block" id="check-ota-btn" style="margin-bottom: 12px;">
-              🔄 Kiểm tra cập nhật nóng (OTA)
+              ${icon('RefreshCw', 16)}<span>Kiểm tra cập nhật nóng (OTA)</span>
             </button>
           </div>
 
@@ -949,7 +949,7 @@ function renderModal() {
                 required
               />
               <button type="submit" class="btn btn-primary btn-block" id="save-lock-btn">
-                Lưu phương thức khóa
+                ${icon('Check', 16)}<span>Lưu phương thức khóa</span>
               </button>
             </form>
           </div>
@@ -977,24 +977,24 @@ function render() {
       <header class="header">
         <div class="header-title"><img src="/zero-logo.png" alt="Zero" class="header-logo-img" /> Zero</div>
         <div class="header-actions">
-          <button class="btn btn-sm" id="settings-btn">⚙️</button>
-          <button class="btn btn-sm" id="backup-btn">Sao lưu</button>
-          <button class="btn btn-danger btn-sm" id="lock-btn">Khóa</button>
+          <button class="btn btn-sm btn-icon" id="settings-btn" aria-label="Cài đặt">${icon('Settings', 17)}</button>
+          <button class="btn btn-sm" id="backup-btn">${icon('Download', 16)}<span>Sao lưu</span></button>
+          <button class="btn btn-danger btn-sm" id="lock-btn">${icon('Lock', 16)}<span>Khóa</span></button>
         </div>
       </header>
       <main class="main-content">${content}</main>
       <nav class="bottom-nav">
         <button class="nav-btn ${state.activeTab === 'passwords' ? 'active' : ''}" data-tab="passwords">
-          <span class="nav-icon">🔑</span><span>Mật khẩu</span>
+          <span class="nav-icon">${icon('KeyRound', 20)}</span><span>Mật khẩu</span>
         </button>
         <button class="nav-btn ${state.activeTab === 'notes' ? 'active' : ''}" data-tab="notes">
-          <span class="nav-icon">📝</span><span>Ghi chú</span>
+          <span class="nav-icon">${icon('FileText', 20)}</span><span>Ghi chú</span>
         </button>
         <button class="nav-btn ${state.activeTab === 'media' ? 'active' : ''}" data-tab="media">
-          <span class="nav-icon">🎬</span><span>Media</span>
+          <span class="nav-icon">${icon('Image', 20)}</span><span>Media</span>
         </button>
         <button class="nav-btn ${state.activeTab === 'docs' ? 'active' : ''}" data-tab="docs">
-          <span class="nav-icon">📁</span><span>Tài liệu</span>
+          <span class="nav-icon">${icon('Folder', 20)}</span><span>Tài liệu</span>
         </button>
       </nav>
     </div>
@@ -1032,6 +1032,17 @@ function bindEvents() {
     state.modal = { type: 'add-pw' };
     render();
   });
+  document.querySelectorAll('[data-toggle-pw]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const id = btn.dataset.togglePw;
+      if (state.revealedPasswordIds.has(id)) {
+        state.revealedPasswordIds.delete(id);
+      } else {
+        state.revealedPasswordIds.add(id);
+      }
+      render();
+    });
+  });
   document.querySelectorAll('[data-copy-user]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const item = state.vault.passwords.find((p) => p.id === btn.dataset.copyUser);
@@ -1047,6 +1058,7 @@ function bindEvents() {
   document.querySelectorAll('[data-del-pw]').forEach((btn) => {
     btn.addEventListener('click', async () => {
       try {
+        state.revealedPasswordIds.delete(btn.dataset.delPw);
         state.vault.passwords = state.vault.passwords.filter((p) => p.id !== btn.dataset.delPw);
         await persistVault();
         render();
@@ -1365,7 +1377,6 @@ function bindEvents() {
     });
   });
 
-  // Lightbox controls & touch swipe
   const openLightboxIndex = async (newIdx) => {
     if (newIdx < 0 || newIdx >= state.vault.media.length) return;
     state.lightbox = { index: newIdx };
@@ -1441,7 +1452,7 @@ function bindEvents() {
     }
   });
 
-  // Export File to Downloads
+  // Export File to Downloads (Docs)
   document.querySelectorAll('[data-export-file]').forEach((btn) => {
     btn.addEventListener('click', async () => {
       const [cat, id] = btn.dataset.exportFile.split(':');
@@ -1458,7 +1469,7 @@ function bindEvents() {
     });
   });
 
-  // Delete File
+  // Delete File (Docs)
   document.querySelectorAll('[data-del-file]').forEach((btn) => {
     btn.addEventListener('click', async () => {
       try {
@@ -1624,7 +1635,6 @@ function bindEvents() {
 
       let activeDek = state.key;
       if (state.isLegacyKey) {
-        // Migrate legacy vault once: create new DEK, re-encrypt all .enc files & vault_data.enc
         const newDek = await generateDEK();
         const allFiles = [...(state.vault.media || []), ...(state.vault.docs || [])];
         for (const item of allFiles) {

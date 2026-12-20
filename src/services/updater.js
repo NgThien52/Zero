@@ -2,9 +2,9 @@ import { Capacitor } from '@capacitor/core';
 import { CapacitorUpdater } from '@capgo/capacitor-updater';
 
 const OTA_VERSION_KEY = 'zero_ota_version';
-const RELEASE_API_URLS = [
-  'https://api.github.com/repos/NgThien52/Zero/releases/tags/latest',
-  'https://api.github.com/repos/NgThien52/KetSatApp/releases/tags/latest'
+const OTA_VERSION_URLS = [
+  'https://ngthien52.github.io/Zero/version.json',
+  'https://ngthien52.github.io/KetSatApp/version.json'
 ];
 
 /**
@@ -20,7 +20,7 @@ export async function initOtaUpdater() {
 }
 
 /**
- * Check GitHub Releases (tag: latest) for dist.zip and apply OTA update if newer.
+ * Check GitHub Pages (gh-pages) version.json for bundle.zip and apply OTA update if newer.
  */
 export async function checkForOtaUpdate(silent = true) {
   if (!Capacitor.isNativePlatform()) {
@@ -31,41 +31,37 @@ export async function checkForOtaUpdate(silent = true) {
   }
 
   try {
-    let release = null;
-    for (const url of RELEASE_API_URLS) {
-      const res = await fetch(url, {
-        headers: { Accept: 'application/vnd.github+json' },
-        cache: 'no-store'
-      });
-      if (res.ok) {
-        release = await res.json();
-        break;
+    let manifest = null;
+    for (const url of OTA_VERSION_URLS) {
+      try {
+        const res = await fetch(`${url}?t=${Date.now()}`, { cache: 'no-store' });
+        if (res.ok) {
+          manifest = await res.json();
+          break;
+        }
+      } catch {
+        // Try next URL
       }
     }
 
-    if (!release) {
-      return { updated: false, message: 'Không thể kết nối máy chủ cập nhật.' };
+    if (!manifest || !manifest.version || !manifest.url) {
+      return { updated: false, message: 'Chưa có gói cập nhật giao diện trên GitHub Pages.' };
     }
 
-    const distAsset = (release.assets || []).find((a) => a.name === 'dist.zip');
-    if (!distAsset) {
-      return { updated: false, message: 'Chưa có gói cập nhật giao diện (dist.zip).' };
-    }
-
-    const remoteVersion = `${distAsset.id}-${distAsset.updated_at || release.published_at || ''}`;
+    const remoteVersion = String(manifest.version);
     const currentVersion = localStorage.getItem(OTA_VERSION_KEY);
     if (currentVersion === remoteVersion) {
       return { updated: false, message: 'Bạn đang sử dụng phiên bản mới nhất.' };
     }
 
     const bundle = await CapacitorUpdater.download({
-      url: distAsset.browser_download_url,
+      url: manifest.url,
       version: remoteVersion
     });
 
     localStorage.setItem(OTA_VERSION_KEY, remoteVersion);
     await CapacitorUpdater.set(bundle);
-    return { updated: true, message: 'Đã cập nhật giao diện mới!' };
+    return { updated: true, message: `Đã cập nhật giao diện mới (v${remoteVersion})!` };
   } catch (err) {
     return { updated: false, message: 'Lỗi kiểm tra cập nhật: ' + (err?.message || String(err)) };
   }
