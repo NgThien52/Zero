@@ -19,6 +19,15 @@ import {
 } from './services/crypto.js';
 import { icon } from './services/icons.js';
 import {
+  checkAllFilesAccess,
+  deleteOriginalMediaBatch,
+  getAutoDeletePref,
+  openAllFilesAccessSettings,
+  pickNativeMedia,
+  readNativeMediaBytes,
+  setAutoDeletePref
+} from './services/mediaVault.js';
+import {
   deleteEncryptedFile,
   exportFileToDownloads,
   exportFullVault,
@@ -132,6 +141,7 @@ const state = {
   pickingFile: false,
   biometricAutoTriggered: false,
   biometricInFlight: false,
+  allFilesAccessGranted: false,
   setupLockType: 'password',
   settingsLockType: 'password',
   revealedPasswordIds: new Set(),
@@ -902,8 +912,9 @@ function renderModal() {
   if (state.modal.type === 'settings') {
     const bioEnabled = Boolean(state.meta?.biometricEnabled);
     const autoExitEnabled = state.meta?.autoExitOnFail !== false;
-    const autoDeleteEnabled = state.meta?.autoDeleteOriginal !== false;
+    const autoDeleteEnabled = getAutoDeletePref(state.meta);
     const isPin = state.settingsLockType === 'pin';
+    const isNative = Capacitor.isNativePlatform();
 
     return `
       <div class="modal-backdrop">
@@ -938,13 +949,27 @@ function renderModal() {
           <div class="setting-row">
             <div>
               <div class="setting-label">Tự động xóa file gốc sau khi nhập</div>
-              <div class="setting-desc">Xóa ảnh/video khỏi Bộ sưu tập sau khi mã hóa xong. Android 11+ cần cấp quyền "Truy cập tất cả tệp" trong Cài đặt máy.</div>
+              <div class="setting-desc">Xóa ảnh/video khỏi Bộ sưu tập sau khi mã hóa & xác minh lưu thành công.</div>
             </div>
             <label class="switch">
               <input type="checkbox" id="toggle-auto-delete" ${autoDeleteEnabled ? 'checked' : ''} />
               <span class="slider"></span>
             </label>
           </div>
+
+          ${isNative ? `
+            <div class="setting-row">
+              <div>
+                <div class="setting-label">Quyền xóa ngầm không cần hỏi lại (All Files Access)</div>
+                <div class="setting-desc" style="color: ${state.allFilesAccessGranted ? 'var(--success)' : 'var(--gold)'}; font-weight: 600;">
+                  ${state.allFilesAccessGranted ? 'Đã cấp quyền — Xóa ngầm tức thì' : 'Chưa cấp quyền — Sẽ hiện hộp thoại xác nhận của Android'}
+                </div>
+              </div>
+              <button type="button" class="btn btn-sm" id="open-all-files-btn">
+                ${icon('Settings', 15)}<span>Cài đặt</span>
+              </button>
+            </div>
+          ` : ''}
 
           <div style="margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border);">
             <button type="button" class="btn btn-block" id="check-ota-btn" style="margin-bottom: 8px;">
@@ -1043,8 +1068,10 @@ function bindEvents() {
     state.modal = { type: 'backup' };
     render();
   });
-  document.getElementById('settings-btn')?.addEventListener('click', () => {
+  document.getElementById('settings-btn')?.addEventListener('click', async () => {
     state.settingsLockType = state.meta?.lockType || 'password';
+    const access = await checkAllFilesAccess();
+    state.allFilesAccessGranted = Boolean(access?.granted);
     state.modal = { type: 'settings' };
     render();
   });
@@ -1217,8 +1244,9 @@ function bindEvents() {
 
     state.pickingFile = true;
     try {
-      const result = requestedCategory === 'media'
-        ? await FilePicker.pickMedia({ multiple: true })
+      const isMediaPick = requestedCategory === 'media';
+      const result = isMediaPick
+        ? await pickNativeMedia()
         : await FilePicker.pickFiles({ multiple: true });
 
       const picked = result?.files || [];
@@ -1229,6 +1257,7 @@ function bindEvents() {
       let successCount = 0;
       const errors = [];
       const warnings = [];
+      const mediaToDelete = [];
       let lastTargetCategory = requestedCategory;
 
       for (const f of picked) {
@@ -1237,15 +1266,23 @@ function bindEvents() {
             name: f.name,
             mimeType: f.mimeType,
             size: f.size,
-            path: f.path,
+            path: isMediaPick ? null : f.path,
             getBuffer: () => {
+              if (isMediaPick && f.uri) return readNativeMediaBytes(f.uri);
               if (f.blob) return f.blob.arrayBuffer();
               if (f.path) return readNativeFileAsArrayBuffer(f.path);
-              throw new Error('Không lấy được đường dẫn tệp từ trình chọn.');
+              throw new Error('Không lấy được dữ liệu tệp từ trình chọn.');
             }
           }, requestedCategory);
           lastTargetCategory = res.category;
           if (res.deleteWarning) warnings.push(res.deleteWarning);
+          if (isMediaPick) {
+            mediaToDelete.push({
+              uri: f.uri || '',
+              mediaStoreUri: f.mediaStoreUri || '',
+              filePath: f.filePath || ''
+            });
+          }
           successCount++;
         } catch (err) {
           errors.push(`• ${f.name || 'Tệp không tên'}: ${err?.message || String(err)}`);
@@ -1256,9 +1293,32 @@ function bindEvents() {
         state.activeTab = lastTargetCategory;
       }
 
+      // Step 3 (Zero Data Loss): Only delete originals after encryption + verification + persistVault succeeded
+      let deleteSummary = '';
+      const autoDelete = getAutoDeletePref(state.meta);
+      if (isMediaPick && autoDelete && mediaToDelete.length > 0) {
+        try {
+          const delRes = await deleteOriginalMediaBatch(mediaToDelete);
+          const delCount = delRes?.deletedCount || 0;
+          const failCount = delRes?.failedCount || 0;
+          if (delCount > 0 && failCount === 0) {
+            deleteSummary = `Đã nhập ${successCount} tệp và xóa sạch ${delCount} bản gốc khỏi Bộ sưu tập!`;
+          } else if (delCount > 0 && failCount > 0) {
+            deleteSummary = `Đã nhập ${successCount} tệp; xóa ${delCount} bản gốc, còn ${failCount} tệp chưa xóa được.`;
+          } else if (failCount > 0) {
+            deleteSummary = `Đã nhập ${successCount} tệp vào Zero (${delRes?.errorReason || 'chưa xóa được bản gốc'}).`;
+          }
+        } catch (delErr) {
+          deleteSummary = `Đã nhập ${successCount} tệp vào Zero (lỗi xóa bản gốc: ${delErr?.message || String(delErr)}).`;
+        }
+      }
+
       if (errors.length > 0) {
         const summary = successCount > 0 ? `Đã lưu thành công ${successCount} tệp.\n\nCác tệp bị lỗi:\n` : '';
         showErrorDetail('Lỗi khi nhập tệp vào Zero', summary + errors.join('\n'));
+      } else if (deleteSummary) {
+        showToast(deleteSummary, 5000);
+        render();
       } else if (warnings.length > 0) {
         showToast(`Đã lưu ${successCount} tệp. ${warnings[0]}`, 5000);
         render();
@@ -1620,9 +1680,19 @@ function bindEvents() {
   });
 
   document.getElementById('toggle-auto-delete')?.addEventListener('change', async (e) => {
-    state.meta.autoDeleteOriginal = e.target.checked;
+    const enabled = e.target.checked;
+    setAutoDeletePref(enabled);
+    state.meta.autoDeleteOriginal = enabled;
     await writeMeta(state.meta);
-    showToast(e.target.checked ? 'Đã bật tự động xóa file gốc sau khi nhập.' : 'Đã tắt tự động xóa file gốc.');
+    showToast(enabled ? 'Đã bật tự động xóa file gốc sau khi nhập.' : 'Đã tắt tự động xóa file gốc.');
+  });
+
+  document.getElementById('open-all-files-btn')?.addEventListener('click', async () => {
+    try {
+      await openAllFilesAccessSettings();
+    } catch (err) {
+      showErrorDetail('Lỗi mở Cài đặt', err?.message || String(err));
+    }
   });
 
   document.getElementById('check-ota-btn')?.addEventListener('click', async () => {
