@@ -53,7 +53,7 @@ import {
   tryDeleteOriginalFile,
   writeMeta
 } from './services/storage.js';
-import { checkForUpdate, getApkDownloadUrl, initOtaUpdater } from './services/updater.js';
+import { checkAndApplyOtaUpdate, getApkDownloadUrl, initOtaUpdater } from './services/updater.js';
 
 const CLIPBOARD_CLEAR_MS = 30 * 1000;
 const LONG_PRESS_MS = 400;
@@ -311,11 +311,16 @@ document.addEventListener('visibilitychange', () => {
   }
 });
 
+let wasAppActive = true;
 try {
   CapApp.addListener('appStateChange', ({ isActive }) => {
     if (!isActive && state.unlocked && !state.pickingFile) {
       lockVault('Đã tự động khóa khi thoát ứng dụng.');
     }
+    if (isActive && !wasAppActive) {
+      checkAndApplyOtaUpdate(false, null, (msg) => showToast(msg, 4000));
+    }
+    wasAppActive = isActive;
   });
 } catch {
   // Web environment
@@ -2677,9 +2682,11 @@ function bindEvents() {
 
   document.getElementById('check-ota-btn')?.addEventListener('click', async () => {
     const statusEl = document.getElementById('ota-status-text');
-    const res = await checkForUpdate(true, (msg) => {
-      if (statusEl) statusEl.textContent = msg;
-    });
+    const res = await checkAndApplyOtaUpdate(
+      true,
+      (msg) => { if (statusEl) statusEl.textContent = msg; },
+      (msg) => showToast(msg, 4000)
+    );
     if (statusEl && res?.message) statusEl.textContent = res.message;
     showToast(res?.message || 'Hoàn tất kiểm tra cập nhật.');
   });
@@ -2845,6 +2852,6 @@ function bindEvents() {
 }
 
 initOtaUpdater().then(() => {
-  checkForUpdate(false);
+  checkAndApplyOtaUpdate(false, null, (msg) => showToast(msg, 4000));
 });
 render();

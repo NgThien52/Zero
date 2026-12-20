@@ -48,7 +48,8 @@ jobs:
         run: |
           mkdir -p ota-pages
           cp -r dist/* ota-pages/
-          (cd dist && zip -r ../ota-pages/bundle.zip .)
+          touch ota-pages/.nojekyll
+          (cd dist && zip -r ../ota-pages/bundle.zip ./*)
           cat <<EOF > ota-pages/version.json
           {
             "version": "${{ github.run_number }}",
