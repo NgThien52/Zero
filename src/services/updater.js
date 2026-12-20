@@ -39,8 +39,22 @@ async function fetchVersionManifest() {
   return res.json();
 }
 
+async function getCurrentOtaVersion() {
+  let current = Number(localStorage.getItem(OTA_VERSION_KEY) || '0');
+  try {
+    const cur = await CapacitorUpdater.current();
+    const bundleVer = Number(cur?.bundle?.versionName || cur?.bundle?.version || 0);
+    if (Number.isFinite(bundleVer) && bundleVer > current) {
+      current = bundleVer;
+    }
+  } catch {
+    // Fall back to localStorage
+  }
+  return current;
+}
+
 /**
- * Check GitHub Pages version.json for a newer bundle.zip, download, set, and reload immediately.
+ * Check GitHub Pages version.json for a newer bundle.zip, download with SHA-256 checksum, set, and reload.
  */
 export async function checkAndApplyOtaUpdate(isManual = false, onStatus = null, onToast = null) {
   const report = (msg) => {
@@ -67,9 +81,9 @@ export async function checkAndApplyOtaUpdate(isManual = false, onStatus = null, 
     const data = await fetchVersionManifest();
     const apkUrl = getApkDownloadUrl(data);
     const remoteVersion = Number(data?.version || 0);
-    const currentOtaVersion = Number(localStorage.getItem(OTA_VERSION_KEY) || '0');
+    const currentOtaVersion = await getCurrentOtaVersion();
 
-    if (!data?.url || !remoteVersion || remoteVersion <= currentOtaVersion) {
+    if (!data?.url || !data?.checksum || !remoteVersion || remoteVersion <= currentOtaVersion) {
       const msg = 'Bạn đang dùng bản mới nhất';
       if (isManual) report(msg);
       return { updated: false, message: msg, apkUrl, version: String(remoteVersion || currentOtaVersion) };
@@ -79,9 +93,10 @@ export async function checkAndApplyOtaUpdate(isManual = false, onStatus = null, 
     report(downloadingMsg);
     toast(downloadingMsg);
 
-    const version = await CapacitorUpdater.download({
+    const bundle = await CapacitorUpdater.download({
       url: data.url,
-      version: String(remoteVersion)
+      version: String(remoteVersion),
+      checksum: data.checksum
     });
 
     localStorage.setItem(OTA_VERSION_KEY, String(remoteVersion));
@@ -89,7 +104,7 @@ export async function checkAndApplyOtaUpdate(isManual = false, onStatus = null, 
     report(applyingMsg);
     toast(applyingMsg);
 
-    await CapacitorUpdater.set(version);
+    await CapacitorUpdater.set(bundle);
     try {
       await CapacitorUpdater.reload();
     } catch {

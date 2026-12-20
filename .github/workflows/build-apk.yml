@@ -50,10 +50,12 @@ jobs:
           cp -r dist/* ota-pages/
           touch ota-pages/.nojekyll
           (cd dist && zip -r ../ota-pages/bundle.zip ./*)
+          CHECKSUM=$(sha256sum ota-pages/bundle.zip | awk '{print $1}')
           cat <<EOF > ota-pages/version.json
           {
             "version": "${{ github.run_number }}",
             "url": "https://ngthien52.github.io/Zero/bundle.zip",
+            "checksum": "${CHECKSUM}",
             "apkUrl": "https://github.com/NgThien52/Zero/releases/latest/download/app-debug.apk"
           }
           EOF
