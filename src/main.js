@@ -32,10 +32,12 @@ import {
   exportFileToDownloads,
   exportFullVault,
   importFullVault,
+  loadDecoyData,
   loadDecryptedFile,
   loadVaultData,
   readMeta,
   readNativeFileAsArrayBuffer,
+  saveDecoyData,
   saveEncryptedFile,
   saveVaultData,
   tryDeleteOriginalFile,
@@ -43,8 +45,9 @@ import {
 } from './services/storage.js';
 import { checkForUpdate, getApkDownloadUrl, initOtaUpdater } from './services/updater.js';
 
-const AUTO_LOCK_MS = 2 * 60 * 1000; // 2 minutes
-const CLIPBOARD_CLEAR_MS = 30 * 1000; // 30 seconds
+const AUTO_LOCK_MS = 2 * 60 * 1000;
+const CLIPBOARD_CLEAR_MS = 30 * 1000;
+const LONG_PRESS_MS = 400;
 
 const MEDIA_EXT_MIME = {
   '.jpg': 'image/jpeg',
@@ -52,6 +55,7 @@ const MEDIA_EXT_MIME = {
   '.png': 'image/png',
   '.webp': 'image/webp',
   '.heic': 'image/heic',
+  '.heif': 'image/heif',
   '.gif': 'image/gif',
   '.mp4': 'video/mp4',
   '.mov': 'video/quicktime',
@@ -64,6 +68,13 @@ const MEDIA_EXT_MIME = {
 function getExtension(filename = '') {
   const idx = filename.lastIndexOf('.');
   return idx >= 0 ? filename.slice(idx).toLowerCase() : '';
+}
+
+function heicToJpgName(name = '') {
+  if (/\.(heic|heif)$/i.test(name)) {
+    return name.replace(/\.(heic|heif)$/i, '.jpg');
+  }
+  return name ? `${name}.jpg` : 'image.jpg';
 }
 
 function resolveFileInfo(file, requestedCategory) {
@@ -120,34 +131,56 @@ function exitAppImmediately() {
       return false;
     }
   }
-  // Do not call window.close() on web preview (would blank the preview pane)
   return false;
+}
+
+function emptyVault() {
+  return {
+    passwords: [],
+    notes: [],
+    media: [],
+    docs: [],
+    folders: { media: [], docs: [] }
+  };
+}
+
+function normalizeVault(loaded) {
+  return {
+    passwords: loaded?.passwords || [],
+    notes: loaded?.notes || [],
+    media: loaded?.media || [],
+    docs: loaded?.docs || [],
+    folders: {
+      media: loaded?.folders?.media || [],
+      docs: loaded?.folders?.docs || []
+    }
+  };
 }
 
 const state = {
   unlocked: false,
+  isDecoy: false,
   key: null,
   isLegacyKey: false,
   currentSecret: null,
   meta: null,
   activeTab: 'passwords',
-  vault: {
-    passwords: [],
-    notes: [],
-    media: [],
-    docs: []
-  },
+  vault: emptyVault(),
   inactivityTimer: null,
   clipboardTimer: null,
   pickingFile: false,
   biometricAutoTriggered: false,
   biometricInFlight: false,
   allFilesAccessGranted: false,
+  biometricHardwareReady: false,
   setupLockType: 'password',
   settingsLockType: 'password',
   revealedPasswordIds: new Set(),
-  selectionMode: false,
-  selectedMediaIds: new Set(),
+  selectionMode: { passwords: false, notes: false, media: false, docs: false },
+  selectedIds: { passwords: new Set(), notes: new Set(), media: new Set(), docs: new Set() },
+  currentFolder: { media: null, docs: null },
+  searchQuery: { passwords: '', notes: '', media: '', docs: '' },
+  healthReport: '',
   lightbox: null,
   modal: null,
   toastMsg: '',
@@ -214,13 +247,17 @@ function renderToast() {
 
 function lockVault(reason = '') {
   state.unlocked = false;
+  state.isDecoy = false;
   state.key = null;
   state.isLegacyKey = false;
   state.currentSecret = null;
-  state.vault = { passwords: [], notes: [], media: [], docs: [] };
+  state.vault = emptyVault();
   state.revealedPasswordIds.clear();
-  state.selectionMode = false;
-  state.selectedMediaIds = new Set();
+  state.selectionMode = { passwords: false, notes: false, media: false, docs: false };
+  state.selectedIds = { passwords: new Set(), notes: new Set(), media: new Set(), docs: new Set() };
+  state.currentFolder = { media: null, docs: null };
+  state.searchQuery = { passwords: '', notes: '', media: '', docs: '' };
+  state.healthReport = '';
   state.lightbox = null;
   state.modal = null;
   state.pickingFile = false;
@@ -267,6 +304,28 @@ try {
   // Web environment
 }
 
+// Flip-to-Lock (Accelerometer Z-axis face-down detection sustained >= 300ms)
+let faceDownSince = 0;
+window.addEventListener('devicemotion', (e) => {
+  if (!state.unlocked || !state.meta?.flipToLock || state.pickingFile) {
+    faceDownSince = 0;
+    return;
+  }
+  const z = e?.accelerationIncludingGravity?.z;
+  if (typeof z !== 'number') return;
+  if (z < -7.5) {
+    const now = Date.now();
+    if (!faceDownSince) {
+      faceDownSince = now;
+    } else if (now - faceDownSince >= 300) {
+      faceDownSince = 0;
+      lockVault('Đã khóa tức thì khi úp điện thoại.');
+    }
+  } else {
+    faceDownSince = 0;
+  }
+}, { passive: true });
+
 function escapeHtml(str = '') {
   return String(str)
     .replace(/&/g, '&amp;')
@@ -290,7 +349,7 @@ async function copyWithAutoClear(text) {
       try {
         await navigator.clipboard.writeText('');
       } catch {
-        // Ignore if app is not focused
+        // Ignore
       }
     }, CLIPBOARD_CLEAR_MS);
   } catch {
@@ -302,35 +361,58 @@ async function persistVault() {
   if (!state.key) {
     throw new Error('Zero đang bị khóa (thiếu khóa mã hóa).');
   }
-  await saveVaultData(state.key, state.vault);
+  if (state.isDecoy) {
+    await saveDecoyData(state.key, state.vault);
+  } else {
+    await saveVaultData(state.key, state.vault);
+  }
 }
 
 async function unlockWithSecret(secret, meta) {
   const salt = new Uint8Array(base64ToArrayBuffer(meta.salt));
   const kek = await deriveKey(secret, salt);
 
-  let dek = kek;
-  let isLegacyKey = true;
-  if (meta.wrappedDek) {
-    dek = await unwrapDEK(kek, meta.wrappedDek);
-    isLegacyKey = false;
+  // 1. Try unlocking real vault first
+  try {
+    let dek = kek;
+    let isLegacyKey = true;
+    if (meta.wrappedDek) {
+      dek = await unwrapDEK(kek, meta.wrappedDek);
+      isLegacyKey = false;
+    }
+    const loaded = await loadVaultData(dek);
+    state.isDecoy = false;
+    state.key = dek;
+    state.isLegacyKey = isLegacyKey;
+    state.currentSecret = secret;
+    state.meta = meta;
+    state.settingsLockType = meta.lockType || 'password';
+    state.vault = normalizeVault(loaded);
+    state.unlocked = true;
+    resetInactivityTimer();
+    render();
+    return;
+  } catch (mainErr) {
+    // 2. If real vault fails and Decoy PIN is configured, try unlocking decoy vault
+    if (meta.decoy?.salt && meta.decoy?.wrappedDek) {
+      const decoySalt = new Uint8Array(base64ToArrayBuffer(meta.decoy.salt));
+      const decoyKek = await deriveKey(secret, decoySalt);
+      const decoyDek = await unwrapDEK(decoyKek, meta.decoy.wrappedDek);
+      const decoyLoaded = await loadDecoyData(decoyDek);
+      state.isDecoy = true;
+      state.key = decoyDek;
+      state.isLegacyKey = false;
+      state.currentSecret = secret;
+      state.meta = meta;
+      state.settingsLockType = 'pin';
+      state.vault = normalizeVault(decoyLoaded);
+      state.unlocked = true;
+      resetInactivityTimer();
+      render();
+      return;
+    }
+    throw mainErr;
   }
-
-  const loaded = await loadVaultData(dek);
-  state.key = dek;
-  state.isLegacyKey = isLegacyKey;
-  state.currentSecret = secret;
-  state.meta = meta;
-  state.settingsLockType = meta.lockType || 'password';
-  state.vault = {
-    passwords: loaded?.passwords || [],
-    notes: loaded?.notes || [],
-    media: loaded?.media || [],
-    docs: loaded?.docs || []
-  };
-  state.unlocked = true;
-  resetInactivityTimer();
-  render();
 }
 
 async function triggerBiometricUnlock(meta) {
@@ -347,7 +429,7 @@ async function triggerBiometricUnlock(meta) {
     if (result?.reason && !result.cancelled) {
       showToast(result.reason, 5000);
     }
-  } catch (err) {
+  } catch {
     const pwInput = document.getElementById('master-pw');
     if (pwInput) pwInput.focus();
     showToast('Vui lòng nhập PIN / Mật khẩu để mở khóa.');
@@ -488,16 +570,18 @@ async function renderAuthScreen() {
           biometricEnabled: false,
           autoExitOnFail: true,
           autoDeleteOriginal: true,
+          flipToLock: false,
           createdAt: new Date().toISOString()
         };
         await writeMeta(newMeta);
 
         state.meta = newMeta;
+        state.isDecoy = false;
         state.key = dek;
         state.isLegacyKey = false;
         state.currentSecret = secret;
         state.settingsLockType = lockType;
-        state.vault = { passwords: [], notes: [], media: [], docs: [] };
+        state.vault = emptyVault();
         await persistVault();
         state.unlocked = true;
         resetInactivityTimer();
@@ -564,31 +648,101 @@ async function renderAuthScreen() {
   }
 }
 
+function renderSearchBar(tab, placeholder) {
+  const q = state.searchQuery[tab] || '';
+  return `
+    <div class="search-bar">
+      <span class="search-icon">${icon('Search', 16)}</span>
+      <input
+        type="search"
+        class="search-input"
+        id="search-input-${tab}"
+        data-search-tab="${tab}"
+        value="${escapeHtml(q)}"
+        placeholder="${escapeHtml(placeholder)}"
+      />
+    </div>
+  `;
+}
+
+function renderFolderBar(category) {
+  const folders = state.vault.folders?.[category] || [];
+  const activeId = state.currentFolder[category];
+  return `
+    <div class="folder-bar">
+      <button class="folder-chip ${activeId === null ? 'active' : ''}" data-select-folder="${category}:">
+        ${icon('Folder', 14)}<span>Tất cả</span>
+      </button>
+      ${folders.map((f) => `
+        <button class="folder-chip ${activeId === f.id ? 'active' : ''}" data-select-folder="${category}:${f.id}">
+          ${icon('Folder', 14)}<span>${escapeHtml(f.name)}</span>
+        </button>
+      `).join('')}
+      <button class="folder-chip" id="create-folder-btn-${category}">
+        ${icon('FolderPlus', 14)}<span>Tạo thư mục</span>
+      </button>
+      ${activeId ? `
+        <button class="folder-chip" id="rename-folder-btn-${category}" title="Đổi tên">${icon('Edit3', 14)}</button>
+        <button class="folder-chip" id="delete-folder-btn-${category}" title="Xóa thư mục" style="color:#F87171;">${icon('Trash2', 14)}</button>
+      ` : ''}
+    </div>
+  `;
+}
+
 function renderPasswordsTab() {
-  const list = state.vault.passwords;
+  const q = (state.searchQuery.passwords || '').trim().toLowerCase();
+  const allList = state.vault.passwords;
+  const list = q
+    ? allList.filter((p) => (p.title || '').toLowerCase().includes(q) || (p.username || '').toLowerCase().includes(q))
+    : allList;
+  const selMode = state.selectionMode.passwords;
+  const selSet = state.selectedIds.passwords;
+
   return `
     <div class="toolbar">
       <strong>Mật khẩu (${list.length})</strong>
-      <button class="btn btn-primary btn-sm" id="add-pw-btn">${icon('Plus', 16)}<span>Thêm mới</span></button>
+      <div class="row">
+        ${allList.length > 0 ? `
+          <button class="btn btn-sm" id="toggle-select-passwords-btn">
+            ${icon('CheckSquare', 16)}<span>${selMode ? 'Xong' : 'Chọn'}</span>
+          </button>
+        ` : ''}
+        <button class="btn btn-primary btn-sm" id="add-pw-btn">${icon('Plus', 16)}<span>Thêm mới</span></button>
+      </div>
     </div>
-    ${list.length === 0 ? '<div class="empty-state">Chưa có mật khẩu nào được lưu.</div>' : ''}
+    ${renderSearchBar('passwords', 'Tìm tài khoản, dịch vụ...')}
+    ${selMode ? `
+      <div class="batch-bar">
+        <span style="font-size:0.82rem;font-weight:600;">Đã chọn ${selSet.size}</span>
+        <div class="row">
+          <button class="btn btn-sm" data-batch-all="passwords">${selSet.size === list.length && list.length > 0 ? 'Bỏ chọn' : 'Tất cả'}</button>
+          <button class="btn btn-danger btn-sm" data-batch-del="passwords" ${selSet.size === 0 ? 'disabled' : ''}>${icon('Trash2', 15)}<span>Xóa (${selSet.size})</span></button>
+        </div>
+      </div>
+    ` : ''}
+    ${list.length === 0 ? '<div class="empty-state">Chưa có mật khẩu nào phù hợp.</div>' : ''}
     ${list.map((item) => {
       const isRevealed = state.revealedPasswordIds.has(item.id);
+      const isSelected = selSet.has(item.id);
       return `
-        <div class="card">
+        <div class="card selectable ${isSelected ? 'selected' : ''}" data-longpress="passwords:${item.id}">
           <div class="card-header">
             <div>
               <div class="card-title">${escapeHtml(item.title)}</div>
               <div class="card-sub">${escapeHtml(item.username)}</div>
             </div>
-            <button class="btn btn-danger btn-sm btn-icon" data-del-pw="${item.id}" aria-label="Xóa">${icon('Trash2', 16)}</button>
+            ${selMode
+              ? `<span class="card-select-pill">${isSelected ? icon('Check', 13) : ''}</span>`
+              : `<button class="btn btn-danger btn-sm btn-icon" data-del-pw="${item.id}" aria-label="Xóa">${icon('Trash2', 16)}</button>`}
           </div>
-          ${isRevealed ? `<div class="pw-reveal-box"><span>${escapeHtml(item.password)}</span></div>` : ''}
-          <div class="row-wrap">
-            <button class="btn btn-sm" data-toggle-pw="${item.id}">${icon(isRevealed ? 'EyeOff' : 'Eye', 16)}<span>${isRevealed ? 'Ẩn' : 'Xem'}</span></button>
-            <button class="btn btn-sm" data-copy-user="${item.id}">${icon('Copy', 16)}<span>Copy TK</span></button>
-            <button class="btn btn-primary btn-sm" data-copy-pw="${item.id}">${icon('Copy', 16)}<span>Copy MK (30s)</span></button>
-          </div>
+          ${!selMode ? `
+            ${isRevealed ? `<div class="pw-reveal-box"><span>${escapeHtml(item.password)}</span></div>` : ''}
+            <div class="row-wrap">
+              <button class="btn btn-sm" data-toggle-pw="${item.id}">${icon(isRevealed ? 'EyeOff' : 'Eye', 16)}<span>${isRevealed ? 'Ẩn' : 'Xem'}</span></button>
+              <button class="btn btn-sm" data-copy-user="${item.id}">${icon('Copy', 16)}<span>Copy TK</span></button>
+              <button class="btn btn-primary btn-sm" data-copy-pw="${item.id}">${icon('Copy', 16)}<span>Copy MK (30s)</span></button>
+            </div>
+          ` : ''}
         </div>
       `;
     }).join('')}
@@ -596,29 +750,68 @@ function renderPasswordsTab() {
 }
 
 function renderNotesTab() {
-  const list = state.vault.notes;
+  const q = (state.searchQuery.notes || '').trim().toLowerCase();
+  const allList = state.vault.notes;
+  const list = q
+    ? allList.filter((n) => (n.title || '').toLowerCase().includes(q) || (n.content || '').toLowerCase().includes(q))
+    : allList;
+  const selMode = state.selectionMode.notes;
+  const selSet = state.selectedIds.notes;
+
   return `
     <div class="toolbar">
       <strong>Ghi chú mật (${list.length})</strong>
-      <button class="btn btn-primary btn-sm" id="add-note-btn">${icon('Plus', 16)}<span>Thêm mới</span></button>
-    </div>
-    ${list.length === 0 ? '<div class="empty-state">Chưa có ghi chú nào.</div>' : ''}
-    ${list.map((item) => `
-      <div class="card">
-        <div class="card-header">
-          <div class="card-title">${escapeHtml(item.title)}</div>
-          <button class="btn btn-danger btn-sm btn-icon" data-del-note="${item.id}" aria-label="Xóa">${icon('Trash2', 16)}</button>
-        </div>
-        <div class="card-sub" style="white-space: pre-wrap;">${escapeHtml(item.content)}</div>
+      <div class="row">
+        ${allList.length > 0 ? `
+          <button class="btn btn-sm" id="toggle-select-notes-btn">
+            ${icon('CheckSquare', 16)}<span>${selMode ? 'Xong' : 'Chọn'}</span>
+          </button>
+        ` : ''}
+        <button class="btn btn-primary btn-sm" id="add-note-btn">${icon('Plus', 16)}<span>Thêm mới</span></button>
       </div>
-    `).join('')}
+    </div>
+    ${renderSearchBar('notes', 'Tìm tiêu đề, nội dung ghi chú...')}
+    ${selMode ? `
+      <div class="batch-bar">
+        <span style="font-size:0.82rem;font-weight:600;">Đã chọn ${selSet.size}</span>
+        <div class="row">
+          <button class="btn btn-sm" data-batch-all="notes">${selSet.size === list.length && list.length > 0 ? 'Bỏ chọn' : 'Tất cả'}</button>
+          <button class="btn btn-danger btn-sm" data-batch-del="notes" ${selSet.size === 0 ? 'disabled' : ''}>${icon('Trash2', 15)}<span>Xóa (${selSet.size})</span></button>
+        </div>
+      </div>
+    ` : ''}
+    ${list.length === 0 ? '<div class="empty-state">Chưa có ghi chú nào phù hợp.</div>' : ''}
+    ${list.map((item) => {
+      const isSelected = selSet.has(item.id);
+      return `
+        <div class="card selectable ${isSelected ? 'selected' : ''}" data-longpress="notes:${item.id}">
+          <div class="card-header">
+            <div class="card-title">${escapeHtml(item.title)}</div>
+            ${selMode
+              ? `<span class="card-select-pill">${isSelected ? icon('Check', 13) : ''}</span>`
+              : `<button class="btn btn-danger btn-sm btn-icon" data-del-note="${item.id}" aria-label="Xóa">${icon('Trash2', 16)}</button>`}
+          </div>
+          <div class="card-sub" style="white-space: pre-wrap;">${escapeHtml(item.content)}</div>
+        </div>
+      `;
+    }).join('')}
   `;
+}
+
+function getFilteredMedia() {
+  const folderId = state.currentFolder.media;
+  const q = (state.searchQuery.media || '').trim().toLowerCase();
+  return state.vault.media.filter((item) => {
+    if (folderId && item.folderId !== folderId) return false;
+    if (q && !(item.name || '').toLowerCase().includes(q)) return false;
+    return true;
+  });
 }
 
 function renderMediaCellInner(item, cached) {
   const { mime } = resolveFileInfo({ name: item.name, type: item.mime }, 'media');
-  const isSelected = state.selectedMediaIds.has(item.id);
-  const checkHtml = state.selectionMode
+  const isSelected = state.selectedIds.media.has(item.id);
+  const checkHtml = state.selectionMode.media
     ? `<div class="media-select-check">${isSelected ? icon('Check', 14) : ''}</div>`
     : '';
 
@@ -670,7 +863,7 @@ async function ensureMediaCached(item) {
 
 function hydrateMediaThumbnails() {
   if (!state.unlocked || state.activeTab !== 'media') return;
-  for (const item of state.vault.media) {
+  for (const item of getFilteredMedia()) {
     if (mediaUrlCache.has(item.id) || mediaLoadingSet.has(item.id)) continue;
     mediaLoadingSet.add(item.id);
     ensureMediaCached(item)
@@ -700,18 +893,20 @@ function hydrateMediaThumbnails() {
 }
 
 function renderMediaTab() {
-  const list = state.vault.media;
-  const selectedCount = state.selectedMediaIds.size;
+  const list = getFilteredMedia();
+  const selMode = state.selectionMode.media;
+  const selSet = state.selectedIds.media;
+  const selectedCount = selSet.size;
   const isNative = Capacitor.isNativePlatform();
 
   return `
     <div class="toolbar">
       <strong>Media (${list.length})</strong>
       <div class="row">
-        ${list.length > 0 ? `
+        ${state.vault.media.length > 0 ? `
           <button class="btn btn-sm" id="toggle-select-media-btn">
             ${icon('CheckSquare', 16)}
-            <span>${state.selectionMode ? 'Xong' : 'Chọn'}</span>
+            <span>${selMode ? 'Xong' : 'Chọn'}</span>
           </button>
         ` : ''}
         ${isNative ? `
@@ -719,28 +914,32 @@ function renderMediaTab() {
         ` : `
           <label class="btn btn-primary btn-sm" style="cursor:pointer;">
             ${icon('Plus', 16)}<span>Nhập Media</span>
-            <input type="file" id="add-media-input" accept="image/*,video/*,audio/*,.jpg,.jpeg,.png,.webp,.heic,.gif,.mp4,.mov,.mkv,.mp3,.m4a,.wav" multiple style="display:none;" />
+            <input type="file" id="add-media-input" accept="image/*,video/*,audio/*,.jpg,.jpeg,.png,.webp,.heic,.heif,.gif,.mp4,.mov,.mkv,.mp3,.m4a,.wav" multiple style="display:none;" />
           </label>
         `}
       </div>
     </div>
 
-    ${state.selectionMode ? `
+    ${renderSearchBar('media', 'Tìm tên ảnh, video, âm thanh...')}
+    ${renderFolderBar('media')}
+
+    ${selMode ? `
       <div class="batch-bar">
-        <span style="font-size:0.82rem;font-weight:600;">Đã chọn ${selectedCount}</span>
-        <div class="row">
-          <button class="btn btn-sm" id="batch-select-all-btn">${selectedCount === list.length ? 'Bỏ chọn' : 'Tất cả'}</button>
-          <button class="btn btn-primary btn-sm" id="batch-export-btn" ${selectedCount === 0 ? 'disabled' : ''}>${icon('Download', 15)}<span>Xuất (${selectedCount})</span></button>
-          <button class="btn btn-danger btn-sm" id="batch-delete-btn" ${selectedCount === 0 ? 'disabled' : ''}>${icon('Trash2', 15)}<span>Xóa (${selectedCount})</span></button>
+        <span style="font-size:0.8rem;font-weight:600;">Đã chọn ${selectedCount}</span>
+        <div class="row-wrap">
+          <button class="btn btn-sm" data-batch-all="media">${selectedCount === list.length && list.length > 0 ? 'Bỏ chọn' : 'Tất cả'}</button>
+          <button class="btn btn-sm" data-batch-move="media" ${selectedCount === 0 ? 'disabled' : ''}>${icon('FolderInput', 15)}<span>Chuyển</span></button>
+          <button class="btn btn-primary btn-sm" id="batch-export-media-btn" ${selectedCount === 0 ? 'disabled' : ''}>${icon('Download', 15)}<span>Xuất</span></button>
+          <button class="btn btn-danger btn-sm" data-batch-del="media" ${selectedCount === 0 ? 'disabled' : ''}>${icon('Trash2', 15)}<span>Xóa</span></button>
         </div>
       </div>
     ` : ''}
 
-    ${list.length === 0 ? '<div class="empty-state">Chưa có Ảnh, Video hoặc Âm thanh nào.</div>' : `
+    ${list.length === 0 ? '<div class="empty-state">Chưa có Ảnh, Video hoặc Âm thanh nào trong mục này.</div>' : `
       <div class="media-grid">
         ${list.map((item) => {
           const cached = mediaUrlCache.get(item.id);
-          const isSelected = state.selectedMediaIds.has(item.id);
+          const isSelected = selSet.has(item.id);
           return `
             <div class="media-cell ${isSelected ? 'selected' : ''}" data-media-id="${item.id}">
               ${renderMediaCellInner(item, cached)}
@@ -754,7 +953,7 @@ function renderMediaTab() {
 
 function renderLightbox() {
   if (!state.lightbox) return '';
-  const list = state.vault.media;
+  const list = getFilteredMedia();
   const idx = state.lightbox.index;
   const item = list[idx];
   if (!item) return '';
@@ -800,37 +999,83 @@ function renderLightbox() {
   `;
 }
 
+function getFilteredDocs() {
+  const folderId = state.currentFolder.docs;
+  const q = (state.searchQuery.docs || '').trim().toLowerCase();
+  return state.vault.docs.filter((item) => {
+    if (folderId && item.folderId !== folderId) return false;
+    if (q && !(item.name || '').toLowerCase().includes(q)) return false;
+    return true;
+  });
+}
+
 function renderDocsTab() {
-  const list = state.vault.docs;
+  const list = getFilteredDocs();
+  const selMode = state.selectionMode.docs;
+  const selSet = state.selectedIds.docs;
   const isNative = Capacitor.isNativePlatform();
+
   return `
     <div class="toolbar">
       <strong>Tài liệu (${list.length})</strong>
-      ${isNative ? `
-        <button class="btn btn-primary btn-sm" id="native-add-doc-btn">${icon('Plus', 16)}<span>Nhập Tài liệu</span></button>
-      ` : `
-        <label class="btn btn-primary btn-sm" style="cursor:pointer;">
-          ${icon('Plus', 16)}<span>Nhập Tài liệu</span>
-          <input type="file" id="add-doc-input" multiple style="display:none;" />
-        </label>
-      `}
+      <div class="row">
+        ${state.vault.docs.length > 0 ? `
+          <button class="btn btn-sm" id="toggle-select-docs-btn">
+            ${icon('CheckSquare', 16)}<span>${selMode ? 'Xong' : 'Chọn'}</span>
+          </button>
+        ` : ''}
+        ${isNative ? `
+          <button class="btn btn-primary btn-sm" id="native-add-doc-btn">${icon('Plus', 16)}<span>Nhập Tài liệu</span></button>
+        ` : `
+          <label class="btn btn-primary btn-sm" style="cursor:pointer;">
+            ${icon('Plus', 16)}<span>Nhập Tài liệu</span>
+            <input type="file" id="add-doc-input" multiple style="display:none;" />
+          </label>
+        `}
+      </div>
     </div>
-    ${list.length === 0 ? '<div class="empty-state">Chưa có tài liệu nào (PDF, Word, Excel, ZIP...).</div>' : ''}
-    ${list.map((item) => `
-      <div class="card">
-        <div class="card-header">
-          <div>
-            <div class="card-title">${escapeHtml(item.name)}</div>
-            <div class="card-sub">${escapeHtml(item.mime || 'Tệp tin')} • ${formatSize(item.size)}</div>
-          </div>
-          <button class="btn btn-danger btn-sm btn-icon" data-del-file="docs:${item.id}" aria-label="Xóa">${icon('Trash2', 16)}</button>
-        </div>
+    ${renderSearchBar('docs', 'Tìm tên tài liệu (PDF, Word, ZIP...)...')}
+    ${renderFolderBar('docs')}
+    ${selMode ? `
+      <div class="batch-bar">
+        <span style="font-size:0.8rem;font-weight:600;">Đã chọn ${selSet.size}</span>
         <div class="row-wrap">
-          <button class="btn btn-primary btn-sm" data-export-file="docs:${item.id}">${icon('Download', 16)}<span>Xuất ra Download</span></button>
+          <button class="btn btn-sm" data-batch-all="docs">${selSet.size === list.length && list.length > 0 ? 'Bỏ chọn' : 'Tất cả'}</button>
+          <button class="btn btn-sm" data-batch-move="docs" ${selSet.size === 0 ? 'disabled' : ''}>${icon('FolderInput', 15)}<span>Chuyển</span></button>
+          <button class="btn btn-primary btn-sm" id="batch-export-docs-btn" ${selSet.size === 0 ? 'disabled' : ''}>${icon('Download', 15)}<span>Xuất</span></button>
+          <button class="btn btn-danger btn-sm" data-batch-del="docs" ${selSet.size === 0 ? 'disabled' : ''}>${icon('Trash2', 15)}<span>Xóa</span></button>
         </div>
       </div>
-    `).join('')}
+    ` : ''}
+    ${list.length === 0 ? '<div class="empty-state">Chưa có tài liệu nào trong mục này.</div>' : ''}
+    ${list.map((item) => {
+      const isSelected = selSet.has(item.id);
+      return `
+        <div class="card selectable ${isSelected ? 'selected' : ''}" data-longpress="docs:${item.id}">
+          <div class="card-header">
+            <div>
+              <div class="card-title">${escapeHtml(item.name)}</div>
+              <div class="card-sub">${escapeHtml(item.mime || 'Tệp tin')} • ${formatSize(item.size)}</div>
+            </div>
+            ${selMode
+              ? `<span class="card-select-pill">${isSelected ? icon('Check', 13) : ''}</span>`
+              : `<button class="btn btn-danger btn-sm btn-icon" data-del-file="docs:${item.id}" aria-label="Xóa">${icon('Trash2', 16)}</button>`}
+          </div>
+          ${!selMode ? `
+            <div class="row-wrap">
+              <button class="btn btn-primary btn-sm" data-export-file="docs:${item.id}">${icon('Download', 16)}<span>Xuất ra Download</span></button>
+            </div>
+          ` : ''}
+        </div>
+      `;
+    }).join('')}
   `;
+}
+
+function getVaultStorageBytes() {
+  const mediaBytes = (state.vault.media || []).reduce((acc, i) => acc + (i.size || 0), 0);
+  const docsBytes = (state.vault.docs || []).reduce((acc, i) => acc + (i.size || 0), 0);
+  return mediaBytes + docsBytes;
 }
 
 function renderModal() {
@@ -887,6 +1132,43 @@ function renderModal() {
       </div>
     `;
   }
+  if (state.modal.type === 'folder-name') {
+    const isEdit = Boolean(state.modal.folderId);
+    return `
+      <div class="modal-backdrop">
+        <div class="modal">
+          <div class="modal-header">
+            <strong>${isEdit ? 'Đổi tên thư mục' : 'Tạo thư mục mới'}</strong>
+            <button class="btn btn-sm btn-icon" id="close-modal" aria-label="Đóng">${icon('X', 16)}</button>
+          </div>
+          <form id="folder-name-form">
+            <input class="input" id="folder-name-input" value="${escapeHtml(state.modal.initialName || '')}" placeholder="Tên thư mục / Album" required />
+            <button type="submit" class="btn btn-primary btn-block">${icon('Check', 16)}<span>${isEdit ? 'Lưu tên mới' : 'Tạo thư mục'}</span></button>
+          </form>
+        </div>
+      </div>
+    `;
+  }
+  if (state.modal.type === 'move-folder') {
+    const cat = state.modal.category;
+    const folders = state.vault.folders?.[cat] || [];
+    return `
+      <div class="modal-backdrop">
+        <div class="modal">
+          <div class="modal-header">
+            <strong>Di chuyển sang thư mục</strong>
+            <button class="btn btn-sm btn-icon" id="close-modal" aria-label="Đóng">${icon('X', 16)}</button>
+          </div>
+          <div style="display:flex;flex-direction:column;gap:8px;">
+            <button class="btn btn-block" data-move-target="${cat}:">${icon('Folder', 16)}<span>Thư mục gốc (Tất cả)</span></button>
+            ${folders.map((f) => `
+              <button class="btn btn-block" data-move-target="${cat}:${f.id}">${icon('Folder', 16)}<span>${escapeHtml(f.name)}</span></button>
+            `).join('')}
+          </div>
+        </div>
+      </div>
+    `;
+  }
   if (state.modal.type === 'backup') {
     return `
       <div class="modal-backdrop">
@@ -913,8 +1195,11 @@ function renderModal() {
     const bioEnabled = Boolean(state.meta?.biometricEnabled);
     const autoExitEnabled = state.meta?.autoExitOnFail !== false;
     const autoDeleteEnabled = getAutoDeletePref(state.meta);
+    const flipToLockEnabled = Boolean(state.meta?.flipToLock);
     const isPin = state.settingsLockType === 'pin';
     const isNative = Capacitor.isNativePlatform();
+    const otaVer = localStorage.getItem('zero_ota_version') || 'Mặc định';
+    const totalUsed = formatSize(getVaultStorageBytes());
 
     return `
       <div class="modal-backdrop">
@@ -938,7 +1223,7 @@ function renderModal() {
           <div class="setting-row">
             <div>
               <div class="setting-label">Tự thoát ứng dụng khi nhập sai</div>
-              <div class="setting-desc">Đóng hẳn Zero nếu sai mật khẩu, mã PIN hoặc vân tay</div>
+              <div class="setting-desc">Đóng hẳn Zero nếu sai mật khẩu hoặc mã PIN</div>
             </div>
             <label class="switch">
               <input type="checkbox" id="toggle-auto-exit" ${autoExitEnabled ? 'checked' : ''} />
@@ -957,12 +1242,23 @@ function renderModal() {
             </label>
           </div>
 
+          <div class="setting-row">
+            <div>
+              <div class="setting-label" style="display:flex;align-items:center;gap:6px;">${icon('Smartphone', 15)}<span>Úp điện thoại khóa ngay (Flip-to-Lock)</span></div>
+              <div class="setting-desc">Tự khóa ngay khi úp sấp màn hình điện thoại xuống</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="toggle-flip-lock" ${flipToLockEnabled ? 'checked' : ''} />
+              <span class="slider"></span>
+            </label>
+          </div>
+
           ${isNative ? `
             <div class="setting-row">
               <div>
-                <div class="setting-label">Quyền xóa ngầm không cần hỏi lại (All Files Access)</div>
+                <div class="setting-label">Quyền xóa ngầm (All Files Access)</div>
                 <div class="setting-desc" style="color: ${state.allFilesAccessGranted ? 'var(--success)' : 'var(--gold)'}; font-weight: 600;">
-                  ${state.allFilesAccessGranted ? 'Đã cấp quyền — Xóa ngầm tức thì' : 'Chưa cấp quyền — Sẽ hiện hộp thoại xác nhận của Android'}
+                  ${state.allFilesAccessGranted ? 'Đã cấp quyền — Xóa ngầm tức thì' : 'Chưa cấp quyền — Sẽ hiện hộp thoại xác nhận'}
                 </div>
               </div>
               <button type="button" class="btn btn-sm" id="open-all-files-btn">
@@ -971,17 +1267,17 @@ function renderModal() {
             </div>
           ` : ''}
 
-          <div style="margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border);">
+          <div style="margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border);">
             <button type="button" class="btn btn-block" id="check-ota-btn" style="margin-bottom: 8px;">
               ${icon('RefreshCw', 16)}<span>Kiểm tra cập nhật</span>
             </button>
             <div id="ota-status-text" class="card-sub" style="text-align: center; margin-bottom: 8px;"></div>
-            <a class="btn btn-sm btn-block" href="${escapeHtml(getApkDownloadUrl())}" target="_blank" rel="noopener" style="text-decoration: none; margin-bottom: 12px;">
+            <a class="btn btn-sm btn-block" href="${escapeHtml(getApkDownloadUrl())}" target="_blank" rel="noopener" style="text-decoration: none;">
               ${icon('Download', 15)}<span>Tải file app-debug.apk mới nhất</span>
             </a>
           </div>
 
-          <div style="padding-top: 12px; border-top: 1px solid var(--border);">
+          <div style="margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border);">
             <div class="setting-label" style="margin-bottom: 8px;">Phương thức khóa</div>
             <div class="segmented">
               <button type="button" class="segmented-btn ${!isPin ? 'active' : ''}" data-settings-lock="password">Mật khẩu chữ + số</button>
@@ -1007,11 +1303,96 @@ function renderModal() {
               </button>
             </form>
           </div>
+
+          ${!state.isDecoy ? `
+            <div style="margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border);">
+              <div class="setting-label" style="margin-bottom: 4px;">Mã PIN phụ (Két mồi)</div>
+              <div class="setting-desc" style="margin-bottom: 8px;">Nhập mã PIN phụ khi mở khóa để vào không gian két mồi tách biệt, che giấu toàn bộ dữ liệu thật.</div>
+              <form id="decoy-pin-form" class="row" style="align-items: stretch;">
+                <input id="decoy-pin-input" class="input pin-input" style="margin-bottom:0;" type="password" inputmode="numeric" pattern="\\d{4,6}" maxlength="6" placeholder="PIN mồi (4–6 số)" required />
+                <button type="submit" class="btn btn-sm">${icon('Check', 15)}<span>Lưu</span></button>
+              </form>
+            </div>
+
+            <div class="health-box">
+              <div class="health-title">${icon('Activity', 16)}<span>Chẩn đoán bảo mật</span></div>
+              <div class="health-item">
+                <span class="health-label">Chống chụp màn hình (FLAG_SECURE)</span>
+                <span class="health-val ${isNative ? 'health-ok' : 'health-warn'}">${isNative ? 'Đang bật' : 'Chỉ Android'}</span>
+              </div>
+              <div class="health-item">
+                <span class="health-label">Quyền xóa ảnh gốc (All Files)</span>
+                <span class="health-val ${state.allFilesAccessGranted ? 'health-ok' : 'health-warn'}">${state.allFilesAccessGranted ? 'Đã cấp quyền' : 'Cần cấp quyền'}</span>
+              </div>
+              <div class="health-item">
+                <span class="health-label">Sinh trắc học (Biometric Keystore)</span>
+                <span class="health-val ${state.biometricHardwareReady && bioEnabled ? 'health-ok' : 'health-warn'}">${state.biometricHardwareReady ? (bioEnabled ? 'Sẵn sàng' : 'Chưa bật') : 'Không khả dụng'}</span>
+              </div>
+              <div class="health-item">
+                <span class="health-label">Thuật toán mã hóa</span>
+                <span class="health-val health-ok">AES-256-GCM</span>
+              </div>
+              <div class="health-item">
+                <span class="health-label">Dung lượng két / Phiên bản OTA</span>
+                <span class="health-val">${totalUsed} • v${escapeHtml(otaVer)}</span>
+              </div>
+              <button type="button" class="btn btn-sm btn-block" id="verify-integrity-btn" style="margin-top: 10px;">
+                ${icon('ShieldCheck', 15)}<span>Kiểm tra toàn vẹn dữ liệu</span>
+              </button>
+              ${state.healthReport ? `<div class="card-sub" style="margin-top:8px;color:var(--text);text-align:center;">${escapeHtml(state.healthReport)}</div>` : ''}
+            </div>
+          ` : ''}
         </div>
       </div>
     `;
   }
   return '';
+}
+
+function attachLongPress(el, { onLongPress, onTap }) {
+  let timer = null;
+  let startX = 0;
+  let startY = 0;
+  let triggered = false;
+  let suppressClick = false;
+
+  el.addEventListener('pointerdown', (e) => {
+    if (e.target.closest('button, input, label, a')) return;
+    triggered = false;
+    startX = e.clientX;
+    startY = e.clientY;
+    timer = setTimeout(() => {
+      triggered = true;
+      suppressClick = true;
+      try {
+        navigator.vibrate?.(25);
+      } catch {
+        // Ignore
+      }
+      onLongPress();
+    }, LONG_PRESS_MS);
+  });
+
+  const cancel = () => clearTimeout(timer);
+  el.addEventListener('pointermove', (e) => {
+    if (Math.abs(e.clientX - startX) > 8 || Math.abs(e.clientY - startY) > 8) {
+      cancel();
+    }
+  });
+  el.addEventListener('pointerup', cancel);
+  el.addEventListener('pointercancel', cancel);
+
+  el.addEventListener('click', (e) => {
+    if (suppressClick || triggered) {
+      e.preventDefault();
+      e.stopPropagation();
+      suppressClick = false;
+      triggered = false;
+      return;
+    }
+    if (e.target.closest('button, input, label, a')) return;
+    onTap();
+  });
 }
 
 function render() {
@@ -1070,8 +1451,9 @@ function bindEvents() {
   });
   document.getElementById('settings-btn')?.addEventListener('click', async () => {
     state.settingsLockType = state.meta?.lockType || 'password';
-    const access = await checkAllFilesAccess();
+    const [access, bio] = await Promise.all([checkAllFilesAccess(), isBiometricAvailable()]);
     state.allFilesAccessGranted = Boolean(access?.granted);
+    state.biometricHardwareReady = Boolean(bio?.available);
     state.modal = { type: 'settings' };
     render();
   });
@@ -1079,6 +1461,205 @@ function bindEvents() {
   document.querySelectorAll('[data-tab]').forEach((btn) => {
     btn.addEventListener('click', () => {
       state.activeTab = btn.dataset.tab;
+      render();
+    });
+  });
+
+  // Search input (preserve focus & cursor position)
+  document.querySelectorAll('[data-search-tab]').forEach((input) => {
+    input.addEventListener('input', (e) => {
+      const tab = input.dataset.searchTab;
+      const pos = e.target.selectionStart;
+      state.searchQuery[tab] = e.target.value;
+      render();
+      const next = document.getElementById(`search-input-${tab}`);
+      if (next) {
+        next.focus();
+        if (typeof pos === 'number') next.setSelectionRange(pos, pos);
+      }
+    });
+  });
+
+  // Folder selection, create, rename, delete
+  document.querySelectorAll('[data-select-folder]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const [cat, id] = btn.dataset.selectFolder.split(':');
+      state.currentFolder[cat] = id || null;
+      render();
+    });
+  });
+
+  ['media', 'docs'].forEach((cat) => {
+    document.getElementById(`create-folder-btn-${cat}`)?.addEventListener('click', () => {
+      state.modal = { type: 'folder-name', category: cat, folderId: null, initialName: '' };
+      render();
+    });
+    document.getElementById(`rename-folder-btn-${cat}`)?.addEventListener('click', () => {
+      const f = (state.vault.folders?.[cat] || []).find((x) => x.id === state.currentFolder[cat]);
+      if (!f) return;
+      state.modal = { type: 'folder-name', category: cat, folderId: f.id, initialName: f.name };
+      render();
+    });
+    document.getElementById(`delete-folder-btn-${cat}`)?.addEventListener('click', async () => {
+      const id = state.currentFolder[cat];
+      if (!id) return;
+      state.vault.folders[cat] = (state.vault.folders[cat] || []).filter((x) => x.id !== id);
+      state.vault[cat] = state.vault[cat].map((item) => (item.folderId === id ? { ...item, folderId: null } : item));
+      state.currentFolder[cat] = null;
+      await persistVault();
+      showToast('Đã xóa thư mục (tệp bên trong được giữ lại ở mục Tất cả).');
+      render();
+    });
+  });
+
+  // Multi-select toggles & batch operations
+  ['passwords', 'notes', 'media', 'docs'].forEach((tab) => {
+    document.getElementById(`toggle-select-${tab}-btn`)?.addEventListener('click', () => {
+      state.selectionMode[tab] = !state.selectionMode[tab];
+      if (!state.selectionMode[tab]) state.selectedIds[tab].clear();
+      render();
+    });
+  });
+
+  document.querySelectorAll('[data-batch-all]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const tab = btn.dataset.batchAll;
+      let items = [];
+      if (tab === 'media') items = getFilteredMedia();
+      else if (tab === 'docs') items = getFilteredDocs();
+      else items = state.vault[tab] || [];
+
+      if (state.selectedIds[tab].size === items.length) {
+        state.selectedIds[tab].clear();
+      } else {
+        state.selectedIds[tab] = new Set(items.map((x) => x.id));
+      }
+      render();
+    });
+  });
+
+  document.querySelectorAll('[data-batch-del]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const tab = btn.dataset.batchDel;
+      const ids = Array.from(state.selectedIds[tab]);
+      if (!ids.length) return;
+      try {
+        if (tab === 'media' || tab === 'docs') {
+          for (const id of ids) {
+            await deleteEncryptedFile(id);
+            if (tab === 'media') revokeMediaCacheItem(id);
+          }
+        }
+        state.vault[tab] = state.vault[tab].filter((x) => !state.selectedIds[tab].has(x.id));
+        await persistVault();
+        state.selectionMode[tab] = false;
+        state.selectedIds[tab].clear();
+        showToast(`Đã xóa ${ids.length} mục khỏi Zero.`);
+        render();
+      } catch (err) {
+        showErrorDetail('Lỗi xóa hàng loạt', err?.message || String(err));
+      }
+    });
+  });
+
+  document.querySelectorAll('[data-batch-move]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.modal = { type: 'move-folder', category: btn.dataset.batchMove };
+      render();
+    });
+  });
+
+  document.querySelectorAll('[data-move-target]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const [cat, folderId] = btn.dataset.moveTarget.split(':');
+      const selSet = state.selectedIds[cat];
+      state.vault[cat] = state.vault[cat].map((item) => (
+        selSet.has(item.id) ? { ...item, folderId: folderId || null } : item
+      ));
+      await persistVault();
+      state.selectionMode[cat] = false;
+      selSet.clear();
+      state.modal = null;
+      showToast('Đã di chuyển tệp sang thư mục mới.');
+      render();
+    });
+  });
+
+  // Long-press on cards (passwords, notes, docs)
+  document.querySelectorAll('[data-longpress]').forEach((card) => {
+    const [tab, id] = card.dataset.longpress.split(':');
+    attachLongPress(card, {
+      onLongPress: () => {
+        state.selectionMode[tab] = true;
+        state.selectedIds[tab].add(id);
+        render();
+      },
+      onTap: () => {
+        if (state.selectionMode[tab]) {
+          if (state.selectedIds[tab].has(id)) state.selectedIds[tab].delete(id);
+          else state.selectedIds[tab].add(id);
+          render();
+        }
+      }
+    });
+  });
+
+  // Long-press & tap on Media Grid cells
+  document.querySelectorAll('.media-cell').forEach((cell) => {
+    const id = cell.dataset.mediaId;
+    attachLongPress(cell, {
+      onLongPress: () => {
+        state.selectionMode.media = true;
+        state.selectedIds.media.add(id);
+        render();
+      },
+      onTap: async () => {
+        if (state.selectionMode.media) {
+          if (state.selectedIds.media.has(id)) state.selectedIds.media.delete(id);
+          else state.selectedIds.media.add(id);
+          render();
+          return;
+        }
+        const filtered = getFilteredMedia();
+        const idx = filtered.findIndex((m) => m.id === id);
+        if (idx < 0) return;
+        state.lightbox = { index: idx };
+        render();
+        const item = filtered[idx];
+        if (item && !mediaUrlCache.has(item.id)) {
+          try {
+            await ensureMediaCached(item);
+            if (state.lightbox?.index === idx) render();
+          } catch (err) {
+            showErrorDetail('Lỗi mở Media', err?.message || String(err));
+          }
+        }
+      }
+    });
+  });
+
+  // Batch export Media / Docs
+  ['media', 'docs'].forEach((cat) => {
+    document.getElementById(`batch-export-${cat}-btn`)?.addEventListener('click', async () => {
+      const ids = Array.from(state.selectedIds[cat]);
+      if (!ids.length) return;
+      showToast(`Đang xuất ${ids.length} tệp ra Download...`, 8000);
+      let ok = 0;
+      for (const id of ids) {
+        const item = state.vault[cat].find((m) => m.id === id);
+        if (!item) continue;
+        try {
+          const buf = await loadDecryptedFile(state.key, item.id);
+          await exportFileToDownloads(item.name, buf, item.mime);
+          ok++;
+        } catch (err) {
+          showErrorDetail('Lỗi xuất tệp hàng loạt', `${item.name}: ${err?.message || String(err)}`);
+          return;
+        }
+      }
+      state.selectionMode[cat] = false;
+      state.selectedIds[cat].clear();
+      showToast(`Đã xuất ${ok} tệp ra thư mục Download!`);
       render();
     });
   });
@@ -1091,11 +1672,8 @@ function bindEvents() {
   document.querySelectorAll('[data-toggle-pw]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const id = btn.dataset.togglePw;
-      if (state.revealedPasswordIds.has(id)) {
-        state.revealedPasswordIds.delete(id);
-      } else {
-        state.revealedPasswordIds.add(id);
-      }
+      if (state.revealedPasswordIds.has(id)) state.revealedPasswordIds.delete(id);
+      else state.revealedPasswordIds.add(id);
       render();
     });
   });
@@ -1141,13 +1719,18 @@ function bindEvents() {
     });
   });
 
-  // Media & Docs import (Web File API + Native Capacitor FilePicker)
-  const importOneEntry = async ({ name, mimeType, size, path, getBuffer }, requestedCategory) => {
-    const { mime, category } = resolveFileInfo({ name, type: mimeType }, requestedCategory);
+  // Media & Docs import
+  const importOneEntry = async ({ name, mimeType, size, path, getData }, requestedCategory) => {
+    const rawInfo = resolveFileInfo({ name, type: mimeType }, requestedCategory);
     const id = crypto.randomUUID();
     let fileSaved = false;
 
-    const buffer = await getBuffer();
+    const dataRes = await getData();
+    const buffer = dataRes?.buffer || dataRes;
+    const finalMime = dataRes?.convertedMime || rawInfo.mime;
+    const finalName = dataRes?.convertedExt ? heicToJpgName(name) : (name || `file-${id.slice(0, 8)}`);
+    const category = rawInfo.category;
+
     if (!buffer || buffer.byteLength === 0) {
       throw new Error('Tệp rỗng (0 byte) hoặc không đọc được dữ liệu từ bộ nhớ.');
     }
@@ -1157,9 +1740,10 @@ function bindEvents() {
 
     const entry = {
       id,
-      name: name || `file-${id.slice(0, 8)}`,
-      mime,
-      size: size || buffer.byteLength,
+      name: finalName,
+      mime: finalMime,
+      size: buffer.byteLength || size,
+      folderId: state.currentFolder[category] || null,
       addedAt: new Date().toISOString()
     };
     state.vault[category].push(entry);
@@ -1173,7 +1757,7 @@ function bindEvents() {
     }
 
     let deleteWarning = '';
-    const autoDelete = state.meta?.autoDeleteOriginal !== false;
+    const autoDelete = getAutoDeletePref(state.meta);
     if (autoDelete && path) {
       const delRes = await tryDeleteOriginalFile(path);
       if (!delRes.deleted) {
@@ -1188,14 +1772,12 @@ function bindEvents() {
     state.pickingFile = false;
     const files = Array.from(fileList || []);
     if (!files.length) return;
-
     if (!state.unlocked || !state.key) {
       showErrorDetail('Zero đã bị khóa', 'Vui lòng mở khóa lại Zero trước khi nhập tệp.');
       return;
     }
 
     showToast(`Đang mã hóa và lưu ${files.length} tệp...`, 10000);
-
     let successCount = 0;
     const errors = [];
     const warnings = [];
@@ -1208,7 +1790,7 @@ function bindEvents() {
           mimeType: file.type,
           size: file.size,
           path: file.path || null,
-          getBuffer: () => readFileAsArrayBuffer(file)
+          getData: async () => ({ buffer: await readFileAsArrayBuffer(file) })
         }, requestedCategory);
         lastTargetCategory = res.category;
         if (res.deleteWarning) warnings.push(res.deleteWarning);
@@ -1221,7 +1803,6 @@ function bindEvents() {
     if (successCount > 0 && state.activeTab !== lastTargetCategory) {
       state.activeTab = lastTargetCategory;
     }
-
     if (errors.length > 0) {
       const summary = successCount > 0 ? `Đã lưu thành công ${successCount} tệp.\n\nCác tệp bị lỗi:\n` : '';
       showErrorDetail('Lỗi khi nhập tệp vào Zero', summary + errors.join('\n'));
@@ -1241,7 +1822,6 @@ function bindEvents() {
       showErrorDetail('Zero đã bị khóa', 'Vui lòng mở khóa lại Zero trước khi nhập tệp.');
       return;
     }
-
     state.pickingFile = true;
     try {
       const isMediaPick = requestedCategory === 'media';
@@ -1253,7 +1833,6 @@ function bindEvents() {
       if (!picked.length) return;
 
       showToast(`Đang mã hóa và lưu ${picked.length} tệp...`, 10000);
-
       let successCount = 0;
       const errors = [];
       const warnings = [];
@@ -1267,10 +1846,10 @@ function bindEvents() {
             mimeType: f.mimeType,
             size: f.size,
             path: isMediaPick ? null : f.path,
-            getBuffer: () => {
-              if (isMediaPick && f.uri) return readNativeMediaBytes(f.uri);
-              if (f.blob) return f.blob.arrayBuffer();
-              if (f.path) return readNativeFileAsArrayBuffer(f.path);
+            getData: async () => {
+              if (isMediaPick && f.uri) return readNativeMediaBytes(f.uri, f.name, f.mimeType);
+              if (f.blob) return { buffer: await f.blob.arrayBuffer() };
+              if (f.path) return { buffer: await readNativeFileAsArrayBuffer(f.path) };
               throw new Error('Không lấy được dữ liệu tệp từ trình chọn.');
             }
           }, requestedCategory);
@@ -1293,7 +1872,6 @@ function bindEvents() {
         state.activeTab = lastTargetCategory;
       }
 
-      // Step 3 (Zero Data Loss): Only delete originals after encryption + verification + persistVault succeeded
       let deleteSummary = '';
       const autoDelete = getAutoDeletePref(state.meta);
       if (isMediaPick && autoDelete && mediaToDelete.length > 0) {
@@ -1340,137 +1918,26 @@ function bindEvents() {
   document.getElementById('native-add-doc-btn')?.addEventListener('click', () => handleNativePick('docs'));
 
   const mediaInput = document.getElementById('add-media-input');
-  mediaInput?.addEventListener('click', () => {
-    state.pickingFile = true;
-  });
+  mediaInput?.addEventListener('click', () => { state.pickingFile = true; });
   mediaInput?.addEventListener('change', async (e) => {
-    const files = e.target.files;
-    await handleFileImport(files, 'media');
+    await handleFileImport(e.target.files, 'media');
     e.target.value = '';
   });
 
   const docInput = document.getElementById('add-doc-input');
-  docInput?.addEventListener('click', () => {
-    state.pickingFile = true;
-  });
+  docInput?.addEventListener('click', () => { state.pickingFile = true; });
   docInput?.addEventListener('change', async (e) => {
-    const files = e.target.files;
-    await handleFileImport(files, 'docs');
+    await handleFileImport(e.target.files, 'docs');
     e.target.value = '';
   });
 
-  // Media Gallery Grid, Selection & Lightbox
-  document.getElementById('toggle-select-media-btn')?.addEventListener('click', () => {
-    state.selectionMode = !state.selectionMode;
-    if (!state.selectionMode) state.selectedMediaIds.clear();
-    render();
-  });
-
-  document.getElementById('batch-select-all-btn')?.addEventListener('click', () => {
-    if (state.selectedMediaIds.size === state.vault.media.length) {
-      state.selectedMediaIds.clear();
-    } else {
-      state.selectedMediaIds = new Set(state.vault.media.map((m) => m.id));
-    }
-    render();
-  });
-
-  document.getElementById('batch-export-btn')?.addEventListener('click', async () => {
-    const ids = Array.from(state.selectedMediaIds);
-    if (!ids.length) return;
-    showToast(`Đang xuất ${ids.length} tệp ra Download...`, 8000);
-    let ok = 0;
-    for (const id of ids) {
-      const item = state.vault.media.find((m) => m.id === id);
-      if (!item) continue;
-      try {
-        const buf = await loadDecryptedFile(state.key, item.id);
-        await exportFileToDownloads(item.name, buf, item.mime);
-        ok++;
-      } catch (err) {
-        showErrorDetail('Lỗi xuất tệp hàng loạt', `${item.name}: ${err?.message || String(err)}`);
-        return;
-      }
-    }
-    state.selectionMode = false;
-    state.selectedMediaIds.clear();
-    showToast(`Đã xuất ${ok} tệp ra thư mục Download!`);
-    render();
-  });
-
-  document.getElementById('batch-delete-btn')?.addEventListener('click', async () => {
-    const ids = Array.from(state.selectedMediaIds);
-    if (!ids.length) return;
-    try {
-      for (const id of ids) {
-        await deleteEncryptedFile(id);
-        revokeMediaCacheItem(id);
-      }
-      state.vault.media = state.vault.media.filter((m) => !state.selectedMediaIds.has(m.id));
-      await persistVault();
-      state.selectionMode = false;
-      state.selectedMediaIds.clear();
-      showToast(`Đã xóa ${ids.length} tệp khỏi Zero.`);
-      render();
-    } catch (err) {
-      showErrorDetail('Lỗi xóa hàng loạt', err?.message || String(err));
-    }
-  });
-
-  document.querySelectorAll('.media-cell').forEach((cell) => {
-    const id = cell.dataset.mediaId;
-    let pressTimer = null;
-    let longPressed = false;
-
-    cell.addEventListener('pointerdown', () => {
-      longPressed = false;
-      pressTimer = setTimeout(() => {
-        longPressed = true;
-        state.selectionMode = true;
-        state.selectedMediaIds.add(id);
-        render();
-      }, 480);
-    });
-
-    const cancelPress = () => {
-      clearTimeout(pressTimer);
-    };
-    cell.addEventListener('pointerup', cancelPress);
-    cell.addEventListener('pointercancel', cancelPress);
-    cell.addEventListener('pointermove', cancelPress);
-
-    cell.addEventListener('click', async () => {
-      if (longPressed) return;
-      if (state.selectionMode) {
-        if (state.selectedMediaIds.has(id)) {
-          state.selectedMediaIds.delete(id);
-        } else {
-          state.selectedMediaIds.add(id);
-        }
-        render();
-        return;
-      }
-      const idx = state.vault.media.findIndex((m) => m.id === id);
-      if (idx < 0) return;
-      state.lightbox = { index: idx };
-      render();
-      const item = state.vault.media[idx];
-      if (item && !mediaUrlCache.has(item.id)) {
-        try {
-          await ensureMediaCached(item);
-          if (state.lightbox?.index === idx) render();
-        } catch (err) {
-          showErrorDetail('Lỗi mở Media', err?.message || String(err));
-        }
-      }
-    });
-  });
-
+  // Lightbox controls
   const openLightboxIndex = async (newIdx) => {
-    if (newIdx < 0 || newIdx >= state.vault.media.length) return;
+    const filtered = getFilteredMedia();
+    if (newIdx < 0 || newIdx >= filtered.length) return;
     state.lightbox = { index: newIdx };
     render();
-    const item = state.vault.media[newIdx];
+    const item = filtered[newIdx];
     if (item && !mediaUrlCache.has(item.id)) {
       try {
         await ensureMediaCached(item);
@@ -1508,7 +1975,7 @@ function bindEvents() {
   }
 
   document.getElementById('lb-export-btn')?.addEventListener('click', async () => {
-    const item = state.vault.media[state.lightbox?.index];
+    const item = getFilteredMedia()[state.lightbox?.index];
     if (!item) return;
     try {
       showToast('Đang xuất tệp ra Download...', 4000);
@@ -1521,19 +1988,18 @@ function bindEvents() {
   });
 
   document.getElementById('lb-delete-btn')?.addEventListener('click', async () => {
+    const filtered = getFilteredMedia();
     const idx = state.lightbox?.index;
-    const item = state.vault.media[idx];
+    const item = filtered[idx];
     if (!item) return;
     try {
       state.vault.media = state.vault.media.filter((m) => m.id !== item.id);
       await deleteEncryptedFile(item.id);
       revokeMediaCacheItem(item.id);
       await persistVault();
-      if (state.vault.media.length === 0) {
-        state.lightbox = null;
-      } else {
-        state.lightbox = { index: Math.min(idx, state.vault.media.length - 1) };
-      }
+      const remaining = getFilteredMedia();
+      if (remaining.length === 0) state.lightbox = null;
+      else state.lightbox = { index: Math.min(idx, remaining.length - 1) };
       showToast('Đã xóa khỏi Zero.');
       render();
     } catch (err) {
@@ -1541,7 +2007,7 @@ function bindEvents() {
     }
   });
 
-  // Export File to Downloads (Docs)
+  // Export & Delete Docs
   document.querySelectorAll('[data-export-file]').forEach((btn) => {
     btn.addEventListener('click', async () => {
       const [cat, id] = btn.dataset.exportFile.split(':');
@@ -1558,7 +2024,6 @@ function bindEvents() {
     });
   });
 
-  // Delete File (Docs)
   document.querySelectorAll('[data-del-file]').forEach((btn) => {
     btn.addEventListener('click', async () => {
       try {
@@ -1619,6 +2084,26 @@ function bindEvents() {
     }
   });
 
+  document.getElementById('folder-name-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const name = document.getElementById('folder-name-input').value.trim();
+    if (!name) return;
+    const { category, folderId } = state.modal;
+    if (!state.vault.folders) state.vault.folders = { media: [], docs: [] };
+    if (folderId) {
+      state.vault.folders[category] = state.vault.folders[category].map((f) => (
+        f.id === folderId ? { ...f, name } : f
+      ));
+    } else {
+      const newFolder = { id: crypto.randomUUID(), name };
+      state.vault.folders[category].push(newFolder);
+      state.currentFolder[category] = newFolder.id;
+    }
+    await persistVault();
+    state.modal = null;
+    render();
+  });
+
   document.getElementById('export-vault-btn')?.addEventListener('click', async () => {
     try {
       showToast('Đang xuất toàn bộ dữ liệu Zero...', 5000);
@@ -1630,9 +2115,7 @@ function bindEvents() {
   });
 
   const importVaultInput = document.getElementById('import-vault-input');
-  importVaultInput?.addEventListener('click', () => {
-    state.pickingFile = true;
-  });
+  importVaultInput?.addEventListener('click', () => { state.pickingFile = true; });
   importVaultInput?.addEventListener('change', async (e) => {
     state.pickingFile = false;
     const file = e.target.files[0];
@@ -1685,6 +2168,12 @@ function bindEvents() {
     state.meta.autoDeleteOriginal = enabled;
     await writeMeta(state.meta);
     showToast(enabled ? 'Đã bật tự động xóa file gốc sau khi nhập.' : 'Đã tắt tự động xóa file gốc.');
+  });
+
+  document.getElementById('toggle-flip-lock')?.addEventListener('change', async (e) => {
+    state.meta.flipToLock = e.target.checked;
+    await writeMeta(state.meta);
+    showToast(e.target.checked ? 'Đã bật úp điện thoại khóa ngay.' : 'Đã tắt úp điện thoại khóa ngay.');
   });
 
   document.getElementById('open-all-files-btn')?.addEventListener('click', async () => {
@@ -1773,6 +2262,64 @@ function bindEvents() {
       saveBtn.disabled = false;
       saveBtn.textContent = 'Lưu phương thức khóa';
     }
+  });
+
+  // Decoy PIN setup
+  document.getElementById('decoy-pin-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const decoyPin = document.getElementById('decoy-pin-input').value.trim();
+    const errMsg = validateSecret(decoyPin, 'pin');
+    if (errMsg) {
+      showToast(errMsg);
+      return;
+    }
+    if (decoyPin === state.currentSecret) {
+      showToast('Mã PIN mồi phải khác với mật khẩu / PIN chính.');
+      return;
+    }
+    try {
+      const decoySalt = generateSalt();
+      const decoyKek = await deriveKey(decoyPin, decoySalt);
+      const decoyDek = await generateDEK();
+      const wrappedDek = await wrapDEK(decoyKek, decoyDek);
+      await saveDecoyData(decoyDek, emptyVault());
+      state.meta.decoy = {
+        salt: arrayBufferToBase64(decoySalt),
+        wrappedDek
+      };
+      await writeMeta(state.meta);
+      showToast('Đã lưu Mã PIN phụ (Két mồi) thành công!');
+      document.getElementById('decoy-pin-input').value = '';
+    } catch (err) {
+      showErrorDetail('Lỗi thiết lập két mồi', err?.message || String(err));
+    }
+  });
+
+  // Integrity Check
+  document.getElementById('verify-integrity-btn')?.addEventListener('click', async () => {
+    const allFiles = [...(state.vault.media || []), ...(state.vault.docs || [])];
+    if (allFiles.length === 0) {
+      state.healthReport = 'Két hiện chưa có tệp đính kèm. Dữ liệu văn bản an toàn 100%.';
+      render();
+      return;
+    }
+    state.healthReport = `Đang kiểm tra 0/${allFiles.length} tệp...`;
+    render();
+    let okCount = 0;
+    const failed = [];
+    for (let i = 0; i < allFiles.length; i++) {
+      const item = allFiles[i];
+      try {
+        await loadDecryptedFile(state.key, item.id);
+        okCount++;
+      } catch {
+        failed.push(item.name);
+      }
+    }
+    state.healthReport = failed.length === 0
+      ? `Toàn vẹn 100%: Đã xác minh ${okCount}/${allFiles.length} tệp mã hóa an toàn.`
+      : `Cảnh báo: ${okCount}/${allFiles.length} tệp an toàn, ${failed.length} tệp lỗi (${failed.join(', ')}).`;
+    render();
   });
 }
 

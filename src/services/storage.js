@@ -12,6 +12,7 @@ import {
 
 const META_FILE = 'vault_meta.json';
 const DATA_FILE = 'vault_data.enc';
+const DECOY_DATA_FILE = 'decoy_data.enc';
 const ENC_DIR = 'vault_files';
 
 const isNative = () => Capacitor.isNativePlatform();
@@ -186,6 +187,49 @@ export async function loadVaultData(key) {
     }
   } catch (err) {
     throw new Error(`Không thể đọc dữ liệu Zero (${DATA_FILE}): ${formatError(err)}`);
+  }
+  if (!raw) return null;
+  const payload = JSON.parse(raw);
+  const plain = await decryptText(key, payload);
+  return JSON.parse(plain);
+}
+
+export async function saveDecoyData(key, decoyObj) {
+  try {
+    const payload = await encryptText(key, JSON.stringify(decoyObj));
+    const json = JSON.stringify(payload);
+    if (isNative()) {
+      await Filesystem.writeFile({
+        path: DECOY_DATA_FILE,
+        data: json,
+        directory: Directory.Data,
+        encoding: Encoding.UTF8,
+        recursive: true
+      });
+      await verifyStoredFile(DECOY_DATA_FILE, false);
+    } else {
+      localStorage.setItem(DECOY_DATA_FILE, json);
+    }
+  } catch (err) {
+    throw new Error(`Không thể lưu dữ liệu két mồi (${DECOY_DATA_FILE}): ${formatError(err)}`);
+  }
+}
+
+export async function loadDecoyData(key) {
+  let raw = null;
+  try {
+    if (isNative()) {
+      const res = await Filesystem.readFile({
+        path: DECOY_DATA_FILE,
+        directory: Directory.Data,
+        encoding: Encoding.UTF8
+      });
+      raw = res.data;
+    } else {
+      raw = localStorage.getItem(DECOY_DATA_FILE);
+    }
+  } catch {
+    return null;
   }
   if (!raw) return null;
   const payload = JSON.parse(raw);

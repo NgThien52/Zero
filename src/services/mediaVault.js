@@ -22,12 +22,16 @@ export async function pickNativeMedia() {
   return MediaVault.pickMedia();
 }
 
-export async function readNativeMediaBytes(uri) {
-  const res = await MediaVault.readMediaBase64({ uri });
+export async function readNativeMediaBytes(uri, name = '', mimeType = '') {
+  const res = await MediaVault.readMediaBase64({ uri, name, mimeType });
   if (!res?.data) {
     throw new Error('Không đọc được dữ liệu từ tệp gốc.');
   }
-  return base64ToArrayBufferAsync(res.data);
+  return {
+    buffer: await base64ToArrayBufferAsync(res.data),
+    convertedMime: res.convertedMime || '',
+    convertedExt: res.convertedExt || ''
+  };
 }
 
 export async function deleteOriginalMediaBatch(items) {

@@ -8,6 +8,9 @@ import android.content.ContentUris;
 import android.content.Context;
 import android.content.Intent;
 import android.database.Cursor;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.graphics.ImageDecoder;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Environment;
@@ -251,11 +254,49 @@ public class MediaVaultPlugin extends Plugin {
     @PluginMethod
     public void readMediaBase64(PluginCall call) {
         String uriStr = call.getString("uri");
+        String fileName = call.getString("name", "");
+        String mimeHint = call.getString("mimeType", "");
         if (uriStr == null || uriStr.isEmpty()) {
             call.reject("Thiếu URI tệp cần đọc.");
             return;
         }
-        try (InputStream in = getContext().getContentResolver().openInputStream(Uri.parse(uriStr))) {
+        Uri uri = Uri.parse(uriStr);
+        ContentResolver cr = getContext().getContentResolver();
+        String detectedMime = cr.getType(uri);
+        String effectiveMime = (detectedMime != null && !detectedMime.isEmpty()) ? detectedMime : mimeHint;
+        String lowerName = fileName.toLowerCase();
+        boolean isHeic = (effectiveMime != null && (effectiveMime.equalsIgnoreCase("image/heic") || effectiveMime.equalsIgnoreCase("image/heif")))
+            || lowerName.endsWith(".heic") || lowerName.endsWith(".heif");
+
+        if (isHeic) {
+            try {
+                Bitmap bitmap = null;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    ImageDecoder.Source source = ImageDecoder.createSource(cr, uri);
+                    bitmap = ImageDecoder.decodeBitmap(source);
+                } else {
+                    try (InputStream in = cr.openInputStream(uri)) {
+                        if (in != null) bitmap = BitmapFactory.decodeStream(in);
+                    }
+                }
+                if (bitmap != null) {
+                    ByteArrayOutputStream jpegOut = new ByteArrayOutputStream();
+                    bitmap.compress(Bitmap.CompressFormat.JPEG, 92, jpegOut);
+                    bitmap.recycle();
+                    String b64 = Base64.encodeToString(jpegOut.toByteArray(), Base64.NO_WRAP);
+                    JSObject ret = new JSObject();
+                    ret.put("data", b64);
+                    ret.put("convertedMime", "image/jpeg");
+                    ret.put("convertedExt", ".jpg");
+                    call.resolve(ret);
+                    return;
+                }
+            } catch (Exception ignored) {
+                // Fall back to raw bytes if ImageDecoder fails
+            }
+        }
+
+        try (InputStream in = cr.openInputStream(uri)) {
             if (in == null) {
                 call.reject("Không thể mở luồng đọc dữ liệu từ URI.");
                 return;
