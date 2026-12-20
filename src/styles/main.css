@@ -880,3 +880,220 @@ button, input, textarea {
 .health-warn {
   color: var(--gold);
 }
+
+/* Square Trash Icon Button in Toolbar */
+.btn-trash-square {
+  position: relative;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border-radius: 8px;
+  border: 1px solid #1E2229;
+  background: var(--surface);
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: color 0.15s ease, border-color 0.15s ease;
+}
+
+.btn-trash-square:hover,
+.btn-trash-square.active {
+  color: var(--text);
+  border-color: var(--gold);
+}
+
+.trash-badge {
+  position: absolute;
+  top: -5px;
+  right: -5px;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: #F59E0B;
+  color: #090A0C;
+  font-size: 0.65rem;
+  font-weight: 700;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  line-height: 1;
+}
+
+/* Trash Media 3-Column Grid */
+.trash-media-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+}
+
+.trash-media-cell {
+  position: relative;
+  aspect-ratio: 1 / 1;
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.trash-media-cell.selected {
+  border-color: var(--gold);
+}
+
+.trash-media-cell.selected .media-thumb {
+  opacity: 0.6;
+  transform: scale(0.95);
+  transition: transform 0.12s ease, opacity 0.12s ease;
+}
+
+.trash-days-badge {
+  position: absolute;
+  left: 6px;
+  bottom: 6px;
+  background: rgba(9, 10, 12, 0.8);
+  color: #F59E0B;
+  font-size: 0.68rem;
+  font-weight: 700;
+  padding: 2px 6px;
+  border-radius: 6px;
+  pointer-events: none;
+}
+
+.trash-media-cell .media-select-check {
+  top: 6px;
+  right: 6px;
+}
+
+.trash-media-cell.selected .media-select-check {
+  background: var(--gold);
+  border-color: var(--gold);
+}
+
+/* Auth Inline Error */
+.auth-error {
+  color: #EF4444;
+  font-size: 0.84rem;
+  font-weight: 500;
+  text-align: center;
+  margin: -2px 0 10px;
+  min-height: 18px;
+}
+
+/* Decoy PIN List */
+.decoy-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.decoy-chip-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 6px 10px;
+  font-size: 0.84rem;
+}
+
+/* Zero Caro Disguise Game */
+.caro-shell {
+  display: flex;
+  flex-direction: column;
+  min-height: 100vh;
+  max-width: 540px;
+  margin: 0 auto;
+  background: #090A0C;
+}
+
+.caro-score {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.85rem;
+  font-weight: 700;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 4px 12px;
+}
+
+.caro-x {
+  color: #F59E0B;
+}
+
+.caro-o {
+  color: #FFFFFF;
+}
+
+.caro-main {
+  flex: 1;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+}
+
+.caro-status {
+  font-size: 0.9rem;
+  font-weight: 600;
+  color: var(--text);
+  text-align: center;
+}
+
+.caro-board {
+  width: 100%;
+  max-width: 440px;
+  aspect-ratio: 1 / 1;
+  display: grid;
+  grid-template-columns: repeat(13, 1fr);
+  grid-template-rows: repeat(13, 1fr);
+  background: #1E2229;
+  gap: 1px;
+  border: 1px solid #2A303B;
+  border-radius: 8px;
+  overflow: hidden;
+  touch-action: manipulation;
+}
+
+.caro-cell {
+  background: #121418;
+  border: none;
+  padding: 0;
+  margin: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: clamp(0.72rem, 3.2vw, 1.05rem);
+  font-weight: 800;
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.caro-cell.last-move {
+  background: rgba(245, 158, 11, 0.14);
+}
+
+.caro-cell.win-cell {
+  background: rgba(245, 158, 11, 0.28);
+  box-shadow: inset 0 0 0 1.5px #F59E0B;
+}
+
+.caro-controls {
+  width: 100%;
+  max-width: 440px;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}

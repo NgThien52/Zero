@@ -34,11 +34,36 @@ export async function readNativeMediaBytes(uri, name = '', mimeType = '') {
   };
 }
 
+export async function backupHiddenOriginal({ id, uri, filePath, name }) {
+  if (!Capacitor.isNativePlatform()) return null;
+  try {
+    return await MediaVault.backupHiddenOriginal({ id, uri, filePath, name });
+  } catch {
+    return null;
+  }
+}
+
 export async function deleteOriginalMediaBatch(items) {
   if (!Capacitor.isNativePlatform() || !items || !items.length) {
     return { deletedCount: 0, failedCount: 0, errorReason: '', mode: 'none' };
   }
   return MediaVault.deleteMediaBatch({ items });
+}
+
+export async function restoreOriginalToGallery({ hiddenFileName, originalPath, name, mimeType }) {
+  if (!Capacitor.isNativePlatform() || !hiddenFileName) {
+    return { restored: false };
+  }
+  return MediaVault.restoreOriginalToGallery({ hiddenFileName, originalPath, name, mimeType });
+}
+
+export async function purgeHiddenOriginal(hiddenFileName) {
+  if (!Capacitor.isNativePlatform() || !hiddenFileName) return;
+  try {
+    await MediaVault.purgeHiddenOriginal({ hiddenFileName });
+  } catch {
+    // Ignore
+  }
 }
 
 export async function checkAllFilesAccess() {

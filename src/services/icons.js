@@ -18,6 +18,7 @@ import {
   Folder,
   FolderInput,
   FolderPlus,
+  Grid3X3,
   Image,
   KeyRound,
   Lock,
@@ -25,12 +26,14 @@ import {
   Play,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
   Settings,
   Share2,
   ShieldCheck,
   Smartphone,
   Trash2,
+  Undo2,
   Upload,
   X
 } from 'lucide';
@@ -44,6 +47,7 @@ export const ICONS = {
   Folder,
   FolderInput,
   FolderPlus,
+  Grid3X3,
   Settings,
   Download,
   Edit3,
@@ -68,6 +72,8 @@ export const ICONS = {
   Check,
   AlertTriangle,
   RefreshCw,
+  RotateCcw,
+  Undo2,
   Upload,
   Dices
 };

@@ -2,6 +2,13 @@ import { App as CapApp } from '@capacitor/app';
 import { Capacitor } from '@capacitor/core';
 import { FilePicker } from '@capawesome/capacitor-file-picker';
 import {
+  CARO_SIZE,
+  checkWin,
+  createEmptyBoard,
+  isBoardFull,
+  pickBestAiMove
+} from './services/caro.js';
+import {
   authenticateWithBiometric,
   clearBiometricSecret,
   isBiometricAvailable,
@@ -19,12 +26,15 @@ import {
 } from './services/crypto.js';
 import { icon } from './services/icons.js';
 import {
+  backupHiddenOriginal,
   checkAllFilesAccess,
   deleteOriginalMediaBatch,
   getAutoDeletePref,
   openAllFilesAccessSettings,
   pickNativeMedia,
+  purgeHiddenOriginal,
   readNativeMediaBytes,
+  restoreOriginalToGallery,
   setAutoDeletePref
 } from './services/mediaVault.js';
 import {
@@ -45,9 +55,9 @@ import {
 } from './services/storage.js';
 import { checkForUpdate, getApkDownloadUrl, initOtaUpdater } from './services/updater.js';
 
-const AUTO_LOCK_MS = 2 * 60 * 1000;
 const CLIPBOARD_CLEAR_MS = 30 * 1000;
 const LONG_PRESS_MS = 400;
+const TRASH_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 
 const MEDIA_EXT_MIME = {
   '.jpg': 'image/jpeg',
@@ -140,7 +150,8 @@ function emptyVault() {
     notes: [],
     media: [],
     docs: [],
-    folders: { media: [], docs: [] }
+    folders: { media: [], docs: [] },
+    trash: { passwords: [], notes: [], media: [], docs: [] }
   };
 }
 
@@ -153,6 +164,12 @@ function normalizeVault(loaded) {
     folders: {
       media: loaded?.folders?.media || [],
       docs: loaded?.folders?.docs || []
+    },
+    trash: {
+      passwords: loaded?.trash?.passwords || [],
+      notes: loaded?.trash?.notes || [],
+      media: loaded?.trash?.media || [],
+      docs: loaded?.trash?.docs || []
     }
   };
 }
@@ -166,7 +183,6 @@ const state = {
   meta: null,
   activeTab: 'passwords',
   vault: emptyVault(),
-  inactivityTimer: null,
   clipboardTimer: null,
   pickingFile: false,
   biometricAutoTriggered: false,
@@ -178,9 +194,21 @@ const state = {
   revealedPasswordIds: new Set(),
   selectionMode: { passwords: false, notes: false, media: false, docs: false },
   selectedIds: { passwords: new Set(), notes: new Set(), media: new Set(), docs: new Set() },
+  trashView: { passwords: false, notes: false, media: false, docs: false },
+  trashSelectedMedia: new Set(),
   currentFolder: { media: null, docs: null },
   searchQuery: { passwords: '', notes: '', media: '', docs: '' },
   healthReport: '',
+  authError: '',
+  caro: {
+    board: createEmptyBoard(),
+    mode: 'ai',
+    turn: 'X',
+    winner: null,
+    winLine: null,
+    history: [],
+    scores: { X: 0, O: 0 }
+  },
   lightbox: null,
   modal: null,
   toastMsg: '',
@@ -255,6 +283,8 @@ function lockVault(reason = '') {
   state.revealedPasswordIds.clear();
   state.selectionMode = { passwords: false, notes: false, media: false, docs: false };
   state.selectedIds = { passwords: new Set(), notes: new Set(), media: new Set(), docs: new Set() };
+  state.trashView = { passwords: false, notes: false, media: false, docs: false };
+  state.trashSelectedMedia.clear();
   state.currentFolder = { media: null, docs: null };
   state.searchQuery = { passwords: '', notes: '', media: '', docs: '' };
   state.healthReport = '';
@@ -263,22 +293,9 @@ function lockVault(reason = '') {
   state.pickingFile = false;
   state.biometricAutoTriggered = false;
   clearMediaCache();
-  clearTimeout(state.inactivityTimer);
   render();
   if (reason) showToast(reason);
 }
-
-function resetInactivityTimer() {
-  if (!state.unlocked) return;
-  clearTimeout(state.inactivityTimer);
-  state.inactivityTimer = setTimeout(() => {
-    lockVault('Đã tự động khóa sau 2 phút không thao tác.');
-  }, AUTO_LOCK_MS);
-}
-
-['click', 'keydown', 'touchstart', 'scroll'].forEach((evt) => {
-  window.addEventListener(evt, resetInactivityTimer, { passive: true });
-});
 
 window.addEventListener('focus', () => {
   if (state.pickingFile) {
@@ -357,62 +374,123 @@ async function copyWithAutoClear(text) {
   }
 }
 
+async function cleanupExpiredTrash() {
+  const now = Date.now();
+  let changed = false;
+  for (const cat of ['passwords', 'notes', 'media', 'docs']) {
+    const kept = [];
+    for (const item of state.vault.trash?.[cat] || []) {
+      const deletedMs = item.deletedAt ? new Date(item.deletedAt).getTime() : now;
+      if (now - deletedMs >= TRASH_RETENTION_MS) {
+        if (cat === 'media' || cat === 'docs') {
+          await deleteEncryptedFile(item.id);
+          if (item.hiddenFileName) await purgeHiddenOriginal(item.hiddenFileName);
+          if (cat === 'media') revokeMediaCacheItem(item.id);
+        }
+        changed = true;
+      } else {
+        kept.push(item);
+      }
+    }
+    if (state.vault.trash) state.vault.trash[cat] = kept;
+  }
+  if (changed) {
+    await persistVault();
+  }
+}
+
+async function moveItemsToTrash(category, ids) {
+  const idSet = new Set(ids);
+  if (!state.vault.trash) state.vault.trash = { passwords: [], notes: [], media: [], docs: [] };
+  if (!state.vault.trash[category]) state.vault.trash[category] = [];
+  const nowIso = new Date().toISOString();
+  const moved = [];
+  const remaining = [];
+  for (const item of state.vault[category] || []) {
+    if (idSet.has(item.id)) {
+      moved.push({ ...item, deletedAt: nowIso });
+      if (category === 'media') revokeMediaCacheItem(item.id);
+    } else {
+      remaining.push(item);
+    }
+  }
+  state.vault[category] = remaining;
+  state.vault.trash[category].unshift(...moved);
+  await persistVault();
+  return moved.length;
+}
+
+function daysRemainingInTrash(deletedAt) {
+  const elapsed = Date.now() - new Date(deletedAt || Date.now()).getTime();
+  return Math.max(1, Math.ceil((TRASH_RETENTION_MS - elapsed) / (24 * 60 * 60 * 1000)));
+}
+
 async function persistVault() {
   if (!state.key) {
     throw new Error('Zero đang bị khóa (thiếu khóa mã hóa).');
   }
-  if (state.isDecoy) {
-    await saveDecoyData(state.key, state.vault);
-  } else {
-    await saveVaultData(state.key, state.vault);
-  }
+  await (state.isDecoy ? saveDecoyData(state.key, state.vault) : saveVaultData(state.key, state.vault));
+}
+
+function resetCaroGame(keepScores = true) {
+  state.caro = {
+    board: createEmptyBoard(),
+    mode: state.caro?.mode || 'ai',
+    turn: 'X',
+    winner: null,
+    winLine: null,
+    history: [],
+    scores: keepScores && state.caro?.scores ? state.caro.scores : { X: 0, O: 0 }
+  };
+}
+
+async function hashDecoyPin(saltB64, pin) {
+  const enc = new TextEncoder();
+  const digest = await crypto.subtle.digest('SHA-256', enc.encode(`${saltB64}:${pin}`));
+  return arrayBufferToBase64(digest);
 }
 
 async function unlockWithSecret(secret, meta) {
-  const salt = new Uint8Array(base64ToArrayBuffer(meta.salt));
-  const kek = await deriveKey(secret, salt);
-
-  // 1. Try unlocking real vault first
-  try {
-    let dek = kek;
-    let isLegacyKey = true;
-    if (meta.wrappedDek) {
-      dek = await unwrapDEK(kek, meta.wrappedDek);
-      isLegacyKey = false;
-    }
-    const loaded = await loadVaultData(dek);
-    state.isDecoy = false;
-    state.key = dek;
-    state.isLegacyKey = isLegacyKey;
-    state.currentSecret = secret;
-    state.meta = meta;
-    state.settingsLockType = meta.lockType || 'password';
-    state.vault = normalizeVault(loaded);
-    state.unlocked = true;
-    resetInactivityTimer();
-    render();
-    return;
-  } catch (mainErr) {
-    // 2. If real vault fails and Decoy PIN is configured, try unlocking decoy vault
-    if (meta.decoy?.salt && meta.decoy?.wrappedDek) {
-      const decoySalt = new Uint8Array(base64ToArrayBuffer(meta.decoy.salt));
-      const decoyKek = await deriveKey(secret, decoySalt);
-      const decoyDek = await unwrapDEK(decoyKek, meta.decoy.wrappedDek);
-      const decoyLoaded = await loadDecoyData(decoyDek);
+  // 1. Check multi-decoy PIN hashes first -> enter Zero Caro disguise mode
+  const decoyList = meta.decoyHashes || [];
+  if (decoyList.length > 0) {
+    const h = await hashDecoyPin(meta.salt, secret);
+    if (decoyList.some((d) => d.hash === h)) {
       state.isDecoy = true;
-      state.key = decoyDek;
+      state.key = null;
       state.isLegacyKey = false;
-      state.currentSecret = secret;
+      state.currentSecret = null;
       state.meta = meta;
-      state.settingsLockType = 'pin';
-      state.vault = normalizeVault(decoyLoaded);
+      state.authError = '';
+      resetCaroGame(false);
       state.unlocked = true;
-      resetInactivityTimer();
       render();
       return;
     }
-    throw mainErr;
   }
+
+  // 2. Try unlocking real vault
+  const salt = new Uint8Array(base64ToArrayBuffer(meta.salt));
+  const kek = await deriveKey(secret, salt);
+
+  let dek = kek;
+  let isLegacyKey = true;
+  if (meta.wrappedDek) {
+    dek = await unwrapDEK(kek, meta.wrappedDek);
+    isLegacyKey = false;
+  }
+  const loaded = await loadVaultData(dek);
+  state.isDecoy = false;
+  state.key = dek;
+  state.isLegacyKey = isLegacyKey;
+  state.currentSecret = secret;
+  state.meta = meta;
+  state.authError = '';
+  state.settingsLockType = meta.lockType || 'password';
+  state.vault = normalizeVault(loaded);
+  state.unlocked = true;
+  await cleanupExpiredTrash();
+  render();
 }
 
 async function triggerBiometricUnlock(meta) {
@@ -445,7 +523,6 @@ async function renderAuthScreen() {
   const lockType = isSetup ? state.setupLockType : (meta.lockType || 'password');
   const isPin = lockType === 'pin';
   const biometricEnabled = Boolean(!isSetup && meta.biometricEnabled);
-  const autoExitOnFail = isSetup ? false : (meta.autoExitOnFail !== false);
 
   appEl.innerHTML = `
     <div class="auth-screen">
@@ -455,7 +532,7 @@ async function renderAuthScreen() {
         <p class="auth-desc">
           ${isSetup
             ? 'Thiết lập khóa bảo vệ lần đầu. Dữ liệu được mã hóa AES-GCM 256-bit (PBKDF2 600.000 vòng).'
-            : (isPin ? 'Nhập mã PIN (4–6 số) để mở khóa Zero.' : 'Nhập Master Password để mở khóa Zero.')}
+            : 'Nhập mã PIN 4 số'}
         </p>
 
         ${isSetup ? `
@@ -469,9 +546,9 @@ async function renderAuthScreen() {
           <div class="input-wrap">
             <input
               id="master-pw"
-              class="input ${isPin ? 'pin-input' : ''}"
+              class="input"
               type="password"
-              ${isPin ? 'inputmode="numeric" pattern="\\d{4,6}" maxlength="6" placeholder="••••"' : 'placeholder="Master Password"'}
+              ${isSetup && isPin ? 'inputmode="numeric" pattern="\\d{4,6}" maxlength="6" placeholder="••••"' : 'placeholder="••••"'}
               required
               autocomplete="current-password"
             />
@@ -488,9 +565,10 @@ async function renderAuthScreen() {
               required
             />
           ` : ''}
+          <div id="auth-error-msg" class="auth-error">${escapeHtml(state.authError || '')}</div>
           <button type="submit" class="btn btn-primary btn-block" id="auth-submit">
             ${icon('Lock', 17)}
-            <span>${isSetup ? 'Tạo Zero' : 'Mở Khóa'}</span>
+            <span>${isSetup ? 'Tạo Zero' : 'Mở khóa'}</span>
           </button>
         </form>
 
@@ -499,21 +577,6 @@ async function renderAuthScreen() {
             ${icon('Fingerprint', 18)}
             <span>Quét vân tay để mở khóa</span>
           </button>
-        ` : ''}
-
-        ${!isSetup ? `
-          <div style="margin-top: 14px; text-align: center; display: flex; flex-direction: column; gap: 8px; align-items: center;">
-            <label class="btn btn-sm" style="cursor: pointer;">
-              ${icon('Upload', 16)}
-              <span>Khôi phục từ file .vault</span>
-              <input type="file" id="auth-restore-input" accept=".vault,application/json" style="display:none;" />
-            </label>
-            <button type="button" class="btn btn-sm" id="auth-check-update-btn">
-              ${icon('RefreshCw', 15)}
-              <span>Kiểm tra cập nhật</span>
-            </button>
-            <div id="auth-update-status" class="card-sub" style="min-height: 16px;"></div>
-          </div>
         ` : ''}
       </div>
     </div>
@@ -584,7 +647,6 @@ async function renderAuthScreen() {
         state.vault = emptyVault();
         await persistVault();
         state.unlocked = true;
-        resetInactivityTimer();
         render();
       } catch (err) {
         showToast('Lỗi khởi tạo: ' + (err?.message || String(err)), 6000);
@@ -592,17 +654,17 @@ async function renderAuthScreen() {
         btn.innerHTML = `${icon('Lock', 17)}<span>Tạo Zero</span>`;
       }
     } else {
+      state.authError = '';
       btn.disabled = true;
       btn.innerHTML = `<span>Đang giải mã...</span>`;
       try {
         await unlockWithSecret(secret, meta);
       } catch {
-        if (autoExitOnFail && exitAppImmediately()) {
-          return;
-        }
-        showToast(isPin ? 'Sai mã PIN.' : 'Sai Master Password.');
+        state.authError = 'Mã PIN không chính xác, vui lòng thử lại';
+        const errEl = document.getElementById('auth-error-msg');
+        if (errEl) errEl.textContent = state.authError;
         btn.disabled = false;
-        btn.innerHTML = `${icon('Lock', 17)}<span>Mở Khóa</span>`;
+        btn.innerHTML = `${icon('Lock', 17)}<span>Mở khóa</span>`;
       }
     }
   });
@@ -610,33 +672,6 @@ async function renderAuthScreen() {
   document.getElementById('biometric-unlock-btn')?.addEventListener('click', () => {
     if (meta) triggerBiometricUnlock(meta);
   });
-
-  document.getElementById('auth-check-update-btn')?.addEventListener('click', async () => {
-    const statusEl = document.getElementById('auth-update-status');
-    const res = await checkForUpdate(true, (msg) => {
-      if (statusEl) statusEl.textContent = msg;
-    });
-    if (statusEl && res?.message) {
-      statusEl.innerHTML = `${escapeHtml(res.message)} · <a href="${escapeHtml(res.apkUrl || getApkDownloadUrl())}" target="_blank" rel="noopener" style="color:var(--gold);text-decoration:none;font-weight:600;">Tải APK</a>`;
-    }
-  });
-
-  const restoreInput = document.getElementById('auth-restore-input');
-  if (restoreInput) {
-    restoreInput.addEventListener('change', async (e) => {
-      const file = e.target.files[0];
-      if (!file) return;
-      try {
-        const text = await file.text();
-        await importFullVault(text);
-        state.biometricAutoTriggered = false;
-        showToast('Đã khôi phục file .vault! Hãy mở khóa Zero.');
-        render();
-      } catch (err) {
-        showToast('Lỗi khôi phục: ' + (err?.message || String(err)), 6000);
-      }
-    });
-  }
 
   if (biometricEnabled && !state.biometricAutoTriggered) {
     state.biometricAutoTriggered = true;
@@ -665,6 +700,16 @@ function renderSearchBar(tab, placeholder) {
   `;
 }
 
+function renderTrashButton(tab) {
+  const count = (state.vault.trash?.[tab] || []).length;
+  return `
+    <button type="button" class="btn-trash-square" data-open-trash="${tab}" aria-label="Thùng rác">
+      ${icon('Trash2', 17)}
+      ${count > 0 ? `<span class="trash-badge">${count}</span>` : ''}
+    </button>
+  `;
+}
+
 function renderFolderBar(category) {
   const folders = state.vault.folders?.[category] || [];
   const activeId = state.currentFolder[category];
@@ -689,7 +734,99 @@ function renderFolderBar(category) {
   `;
 }
 
+function renderTrashView(category) {
+  const list = state.vault.trash?.[category] || [];
+  const q = (state.searchQuery[category] || '').trim().toLowerCase();
+  const filtered = q
+    ? list.filter((i) => ((i.name || i.title || '') + ' ' + (i.username || '')).toLowerCase().includes(q))
+    : list;
+
+  if (category === 'media') {
+    const selCount = state.trashSelectedMedia.size;
+    return `
+      <div class="toolbar">
+        <div class="row">
+          <button class="btn btn-sm btn-icon" data-close-trash="media" aria-label="Quay lại">${icon('ArrowLeft', 16)}</button>
+          <strong>Thùng rác Media (${filtered.length})</strong>
+        </div>
+        ${filtered.length > 0 ? `
+          <button class="btn btn-sm" id="trash-media-select-all">
+            ${icon('CheckSquare', 15)}<span>${selCount === filtered.length ? 'Bỏ chọn' : 'Chọn tất cả'}</span>
+          </button>
+        ` : ''}
+      </div>
+      ${renderSearchBar('media', 'Tìm trong thùng rác...')}
+      ${selCount > 0 ? `
+        <div class="batch-bar" style="flex-direction:column;align-items:stretch;">
+          <div style="font-size:0.8rem;font-weight:600;">Đã chọn ${selCount} mục</div>
+          <div class="row-wrap">
+            <button class="btn btn-sm" id="trash-media-restore-sel">${icon('RotateCcw', 15)}<span>Khôi phục vào két</span></button>
+            <button class="btn btn-primary btn-sm" id="trash-media-gallery-sel">${icon('Eye', 15)}<span>Xóa &amp; Hiện lại ở Bộ sưu tập</span></button>
+            <button class="btn btn-danger btn-sm" id="trash-media-purge-sel">${icon('Trash2', 15)}<span>Xóa vĩnh viễn</span></button>
+          </div>
+        </div>
+      ` : ''}
+      ${filtered.length === 0 ? '<div class="empty-state">Thùng rác Media đang trống.</div>' : `
+        <div class="trash-media-grid">
+          ${filtered.map((item) => {
+            const cached = mediaUrlCache.get(item.id);
+            const isSelected = state.trashSelectedMedia.has(item.id);
+            const days = daysRemainingInTrash(item.deletedAt);
+            return `
+              <div class="trash-media-cell ${isSelected ? 'selected' : ''}" data-trash-media-id="${item.id}">
+                ${renderMediaCellInner(item, cached, isSelected, true)}
+                <span class="trash-days-badge">${days}d</span>
+              </div>
+            `;
+          }).join('')}
+        </div>
+      `}
+    `;
+  }
+
+  return `
+    <div class="toolbar">
+      <div class="row">
+        <button class="btn btn-sm btn-icon" data-close-trash="${category}" aria-label="Quay lại">${icon('ArrowLeft', 16)}</button>
+        <strong>Thùng rác (${filtered.length})</strong>
+      </div>
+      ${list.length > 0 ? `
+        <button class="btn btn-danger btn-sm" id="empty-trash-btn" data-empty-trash="${category}">
+          ${icon('Trash2', 15)}<span>Dọn sạch</span>
+        </button>
+      ` : ''}
+    </div>
+    ${renderSearchBar(category, 'Tìm trong thùng rác...')}
+    <p class="card-sub" style="margin-bottom:10px;">Mục trong thùng rác sẽ tự động xóa vĩnh viễn sau 7 ngày.</p>
+    ${filtered.length === 0 ? '<div class="empty-state">Thùng rác đang trống.</div>' : ''}
+    ${filtered.map((item) => `
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <div class="card-title">${escapeHtml(item.name || item.title)}</div>
+            <div class="card-sub">${item.username ? escapeHtml(item.username) + ' • ' : (item.size ? formatSize(item.size) + ' • ' : '')}Còn ${daysRemainingInTrash(item.deletedAt)} ngày</div>
+          </div>
+        </div>
+        <div class="row-wrap">
+          <button class="btn btn-sm" data-trash-restore="${category}:${item.id}">
+            ${icon('RotateCcw', 15)}<span>Khôi phục vào két</span>
+          </button>
+          ${category === 'docs' ? `
+            <button class="btn btn-primary btn-sm" data-trash-gallery="${category}:${item.id}">
+              ${icon('Eye', 15)}<span>Xóa &amp; Xuất ra máy</span>
+            </button>
+          ` : ''}
+          <button class="btn btn-danger btn-sm" data-trash-purge="${category}:${item.id}">
+            ${icon('Trash2', 15)}<span>Xóa vĩnh viễn</span>
+          </button>
+        </div>
+      </div>
+    `).join('')}
+  `;
+}
+
 function renderPasswordsTab() {
+  if (state.trashView.passwords) return renderTrashView('passwords');
   const q = (state.searchQuery.passwords || '').trim().toLowerCase();
   const allList = state.vault.passwords;
   const list = q
@@ -707,6 +844,7 @@ function renderPasswordsTab() {
             ${icon('CheckSquare', 16)}<span>${selMode ? 'Xong' : 'Chọn'}</span>
           </button>
         ` : ''}
+        ${renderTrashButton('passwords')}
         <button class="btn btn-primary btn-sm" id="add-pw-btn">${icon('Plus', 16)}<span>Thêm mới</span></button>
       </div>
     </div>
@@ -750,6 +888,7 @@ function renderPasswordsTab() {
 }
 
 function renderNotesTab() {
+  if (state.trashView.notes) return renderTrashView('notes');
   const q = (state.searchQuery.notes || '').trim().toLowerCase();
   const allList = state.vault.notes;
   const list = q
@@ -767,6 +906,7 @@ function renderNotesTab() {
             ${icon('CheckSquare', 16)}<span>${selMode ? 'Xong' : 'Chọn'}</span>
           </button>
         ` : ''}
+        ${renderTrashButton('notes')}
         <button class="btn btn-primary btn-sm" id="add-note-btn">${icon('Plus', 16)}<span>Thêm mới</span></button>
       </div>
     </div>
@@ -808,10 +948,11 @@ function getFilteredMedia() {
   });
 }
 
-function renderMediaCellInner(item, cached) {
+function renderMediaCellInner(item, cached, forceSelected = null, forceShowCheck = false) {
   const { mime } = resolveFileInfo({ name: item.name, type: item.mime }, 'media');
-  const isSelected = state.selectedIds.media.has(item.id);
-  const checkHtml = state.selectionMode.media
+  const isSelected = forceSelected !== null ? forceSelected : state.selectedIds.media.has(item.id);
+  const showCheck = forceShowCheck || state.selectionMode.media;
+  const checkHtml = showCheck
     ? `<div class="media-select-check">${isSelected ? icon('Check', 14) : ''}</div>`
     : '';
 
@@ -863,16 +1004,27 @@ async function ensureMediaCached(item) {
 
 function hydrateMediaThumbnails() {
   if (!state.unlocked || state.activeTab !== 'media') return;
-  for (const item of getFilteredMedia()) {
+  const isTrash = state.trashView.media;
+  const items = isTrash ? (state.vault.trash?.media || []) : getFilteredMedia();
+  for (const item of items) {
     if (mediaUrlCache.has(item.id) || mediaLoadingSet.has(item.id)) continue;
     mediaLoadingSet.add(item.id);
     ensureMediaCached(item)
       .then((cached) => {
         mediaLoadingSet.delete(item.id);
         if (!state.unlocked || state.activeTab !== 'media') return;
-        const cell = document.querySelector(`.media-cell[data-media-id="${item.id}"]`);
+        const selector = isTrash
+          ? `.trash-media-cell[data-trash-media-id="${item.id}"]`
+          : `.media-cell[data-media-id="${item.id}"]`;
+        const cell = document.querySelector(selector);
         if (cell) {
-          cell.innerHTML = renderMediaCellInner(item, cached);
+          if (isTrash) {
+            const days = daysRemainingInTrash(item.deletedAt);
+            const isSel = state.trashSelectedMedia.has(item.id);
+            cell.innerHTML = `${renderMediaCellInner(item, cached, isSel, true)}<span class="trash-days-badge">${days}d</span>`;
+          } else {
+            cell.innerHTML = renderMediaCellInner(item, cached);
+          }
           const vid = cell.querySelector(`video[data-video-thumb="${item.id}"]`);
           if (vid) {
             vid.addEventListener('loadedmetadata', () => {
@@ -893,6 +1045,9 @@ function hydrateMediaThumbnails() {
 }
 
 function renderMediaTab() {
+  if (state.trashView.media) {
+    return renderTrashView('media');
+  }
   const list = getFilteredMedia();
   const selMode = state.selectionMode.media;
   const selSet = state.selectedIds.media;
@@ -909,11 +1064,12 @@ function renderMediaTab() {
             <span>${selMode ? 'Xong' : 'Chọn'}</span>
           </button>
         ` : ''}
+        ${renderTrashButton('media')}
         ${isNative ? `
-          <button class="btn btn-primary btn-sm" id="native-add-media-btn">${icon('Plus', 16)}<span>Nhập Media</span></button>
+          <button class="btn btn-primary btn-sm" id="native-add-media-btn">${icon('Plus', 16)}<span>Thêm mới</span></button>
         ` : `
           <label class="btn btn-primary btn-sm" style="cursor:pointer;">
-            ${icon('Plus', 16)}<span>Nhập Media</span>
+            ${icon('Plus', 16)}<span>Thêm mới</span>
             <input type="file" id="add-media-input" accept="image/*,video/*,audio/*,.jpg,.jpeg,.png,.webp,.heic,.heif,.gif,.mp4,.mov,.mkv,.mp3,.m4a,.wav" multiple style="display:none;" />
           </label>
         `}
@@ -929,7 +1085,6 @@ function renderMediaTab() {
         <div class="row-wrap">
           <button class="btn btn-sm" data-batch-all="media">${selectedCount === list.length && list.length > 0 ? 'Bỏ chọn' : 'Tất cả'}</button>
           <button class="btn btn-sm" data-batch-move="media" ${selectedCount === 0 ? 'disabled' : ''}>${icon('FolderInput', 15)}<span>Chuyển</span></button>
-          <button class="btn btn-primary btn-sm" id="batch-export-media-btn" ${selectedCount === 0 ? 'disabled' : ''}>${icon('Download', 15)}<span>Xuất</span></button>
           <button class="btn btn-danger btn-sm" data-batch-del="media" ${selectedCount === 0 ? 'disabled' : ''}>${icon('Trash2', 15)}<span>Xóa</span></button>
         </div>
       </div>
@@ -992,7 +1147,6 @@ function renderLightbox() {
         ${idx < list.length - 1 ? `<button class="lightbox-nav next" id="lb-next-btn" aria-label="Tiếp">${icon('ChevronRight', 22)}</button>` : ''}
       </div>
       <div class="lightbox-bottom">
-        <button class="lightbox-action-btn" id="lb-export-btn">${icon('Download', 17)}<span>Xuất ra Download</span></button>
         <button class="lightbox-action-btn danger" id="lb-delete-btn">${icon('Trash2', 17)}<span>Xóa khỏi Zero</span></button>
       </div>
     </div>
@@ -1010,6 +1164,9 @@ function getFilteredDocs() {
 }
 
 function renderDocsTab() {
+  if (state.trashView.docs) {
+    return renderTrashView('docs');
+  }
   const list = getFilteredDocs();
   const selMode = state.selectionMode.docs;
   const selSet = state.selectedIds.docs;
@@ -1024,11 +1181,12 @@ function renderDocsTab() {
             ${icon('CheckSquare', 16)}<span>${selMode ? 'Xong' : 'Chọn'}</span>
           </button>
         ` : ''}
+        ${renderTrashButton('docs')}
         ${isNative ? `
-          <button class="btn btn-primary btn-sm" id="native-add-doc-btn">${icon('Plus', 16)}<span>Nhập Tài liệu</span></button>
+          <button class="btn btn-primary btn-sm" id="native-add-doc-btn">${icon('Plus', 16)}<span>Thêm mới</span></button>
         ` : `
           <label class="btn btn-primary btn-sm" style="cursor:pointer;">
-            ${icon('Plus', 16)}<span>Nhập Tài liệu</span>
+            ${icon('Plus', 16)}<span>Thêm mới</span>
             <input type="file" id="add-doc-input" multiple style="display:none;" />
           </label>
         `}
@@ -1222,19 +1380,8 @@ function renderModal() {
 
           <div class="setting-row">
             <div>
-              <div class="setting-label">Tự thoát ứng dụng khi nhập sai</div>
-              <div class="setting-desc">Đóng hẳn Zero nếu sai mật khẩu hoặc mã PIN</div>
-            </div>
-            <label class="switch">
-              <input type="checkbox" id="toggle-auto-exit" ${autoExitEnabled ? 'checked' : ''} />
-              <span class="slider"></span>
-            </label>
-          </div>
-
-          <div class="setting-row">
-            <div>
-              <div class="setting-label">Tự động xóa file gốc sau khi nhập</div>
-              <div class="setting-desc">Xóa ảnh/video khỏi Bộ sưu tập sau khi mã hóa & xác minh lưu thành công.</div>
+              <div class="setting-label">Tự động ẩn ảnh gốc khỏi Bộ sưu tập khi nhập</div>
+              <div class="setting-desc">Ảnh sẽ biến mất khỏi Bộ sưu tập và tự động hiện lại khi bạn xóa khỏi Zero</div>
             </div>
             <label class="switch">
               <input type="checkbox" id="toggle-auto-delete" ${autoDeleteEnabled ? 'checked' : ''} />
@@ -1306,12 +1453,36 @@ function renderModal() {
 
           ${!state.isDecoy ? `
             <div style="margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border);">
-              <div class="setting-label" style="margin-bottom: 4px;">Mã PIN phụ (Két mồi)</div>
-              <div class="setting-desc" style="margin-bottom: 8px;">Nhập mã PIN phụ khi mở khóa để vào không gian két mồi tách biệt, che giấu toàn bộ dữ liệu thật.</div>
+              <div class="setting-label" style="margin-bottom: 4px;">Danh sách mã PIN mồi (Cờ Caro)</div>
+              <div class="setting-desc" style="margin-bottom: 8px;">Nhập bất kỳ mã nào bên dưới ở màn hình khóa để mở ngay game Zero Caro ngụy trang.</div>
               <form id="decoy-pin-form" class="row" style="align-items: stretch;">
-                <input id="decoy-pin-input" class="input pin-input" style="margin-bottom:0;" type="password" inputmode="numeric" pattern="\\d{4,6}" maxlength="6" placeholder="PIN mồi (4–6 số)" required />
-                <button type="submit" class="btn btn-sm">${icon('Check', 15)}<span>Lưu</span></button>
+                <input id="decoy-pin-input" class="input" style="margin-bottom:0;" type="text" placeholder="VD: 1234, 0000..." required />
+                <button type="submit" class="btn btn-primary btn-sm" style="flex-shrink:0;">${icon('Plus', 15)}<span>Thêm mã mồi</span></button>
               </form>
+              <div class="decoy-list">
+                ${(state.meta?.decoyHashes || []).length === 0
+                  ? '<div class="card-sub">Chưa có mã mồi nào.</div>'
+                  : (state.meta?.decoyHashes || []).map((d) => `
+                    <div class="decoy-chip-row">
+                      <span>${escapeHtml(d.label)}</span>
+                      <button type="button" class="btn btn-danger btn-sm btn-icon" data-del-decoy="${d.id}" aria-label="Xóa mã mồi">${icon('Trash2', 14)}</button>
+                    </div>
+                  `).join('')}
+              </div>
+            </div>
+
+            <div style="margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border);">
+              <div class="setting-label" style="margin-bottom: 4px;">Sao lưu &amp; Khôi phục</div>
+              <div class="setting-desc" style="margin-bottom: 8px;">Xuất toàn bộ dữ liệu hoặc khôi phục từ file .vault dự phòng.</div>
+              <div style="display:flex;flex-direction:column;gap:8px;">
+                <button type="button" class="btn btn-sm btn-block" id="settings-export-vault-btn">
+                  ${icon('Download', 15)}<span>Xuất toàn bộ dữ liệu (.vault)</span>
+                </button>
+                <label class="btn btn-primary btn-sm btn-block" style="cursor:pointer;">
+                  ${icon('Upload', 15)}<span>Khôi phục từ file .vault</span>
+                  <input type="file" id="settings-import-vault-input" accept=".vault,application/json" style="display:none;" />
+                </label>
+              </div>
             </div>
 
             <div class="health-box">
@@ -1395,9 +1566,154 @@ function attachLongPress(el, { onLongPress, onTap }) {
   });
 }
 
+function renderCaroScreen() {
+  const { board, mode, turn, winner, winLine, history, scores } = state.caro;
+  const lastMove = history.length ? history[history.length - 1] : null;
+  const winSet = new Set((winLine || []).map(([r, c]) => `${r},${c}`));
+
+  let statusText = '';
+  if (winner === 'DRAW') {
+    statusText = 'Hòa nhau!';
+  } else if (winner) {
+    statusText = winner === 'X'
+      ? 'Người chơi X thắng!'
+      : (mode === 'ai' ? 'Máy (O) thắng!' : 'Người chơi O thắng!');
+  } else {
+    statusText = turn === 'X'
+      ? 'Lượt của X'
+      : (mode === 'ai' ? 'Máy (O) đang suy nghĩ...' : 'Lượt của O');
+  }
+
+  appEl.innerHTML = `
+    <div class="caro-shell">
+      <header class="header">
+        <div class="header-title">${icon('Grid3X3', 20)}<span>Zero Caro</span></div>
+        <div class="caro-score">
+          <span class="caro-x">X: ${scores.X}</span>
+          <span style="color:var(--text-muted);">|</span>
+          <span class="caro-o">O: ${scores.O}</span>
+        </div>
+        <button class="btn btn-danger btn-sm" id="caro-lock-btn">${icon('Lock', 16)}<span>Khóa</span></button>
+      </header>
+      <main class="caro-main">
+        <div class="segmented" style="width:100%;max-width:440px;margin-bottom:0;">
+          <button type="button" class="segmented-btn ${mode === 'ai' ? 'active' : ''}" data-caro-mode="ai">Đấu với Máy (AI)</button>
+          <button type="button" class="segmented-btn ${mode === 'pvp' ? 'active' : ''}" data-caro-mode="pvp">2 Người chơi</button>
+        </div>
+        <div class="caro-status">${statusText}</div>
+        <div class="caro-board">
+          ${board.map((row, r) => row.map((cell, c) => {
+            const isWin = winSet.has(`${r},${c}`);
+            const isLast = lastMove && lastMove.r === r && lastMove.c === c;
+            const cls = `caro-cell${isLast ? ' last-move' : ''}${isWin ? ' win-cell' : ''}`;
+            const mark = cell === 'X'
+              ? '<span class="caro-x">X</span>'
+              : (cell === 'O' ? '<span class="caro-o">O</span>' : '');
+            return `<button type="button" class="${cls}" data-caro-cell="${r}:${c}">${mark}</button>`;
+          }).join('')).join('')}
+        </div>
+        <div class="caro-controls">
+          <button type="button" class="btn" id="caro-undo-btn" ${history.length === 0 ? 'disabled' : ''}>
+            ${icon('Undo2', 16)}<span>Đi lại 1 bước</span>
+          </button>
+          <button type="button" class="btn btn-primary" id="caro-new-btn">
+            ${icon('RotateCcw', 16)}<span>Ván mới</span>
+          </button>
+        </div>
+      </main>
+    </div>
+  `;
+
+  document.getElementById('caro-lock-btn')?.addEventListener('click', () => lockVault());
+
+  document.querySelectorAll('[data-caro-mode]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.caro.mode = btn.dataset.caroMode;
+      resetCaroGame(false);
+      render();
+    });
+  });
+
+  document.getElementById('caro-new-btn')?.addEventListener('click', () => {
+    resetCaroGame(true);
+    render();
+  });
+
+  document.getElementById('caro-undo-btn')?.addEventListener('click', () => {
+    const { history: h, board: b, mode: m, winner: w } = state.caro;
+    if (h.length === 0) return;
+    if (w && w !== 'DRAW' && state.caro.scores[w] > 0) {
+      state.caro.scores[w]--;
+    }
+    const steps = (m === 'ai' && h.length >= 2 && state.caro.turn === 'X' && !w) ? 2 : 1;
+    for (let i = 0; i < steps && h.length > 0; i++) {
+      const last = h.pop();
+      b[last.r][last.c] = null;
+      state.caro.turn = last.player;
+    }
+    state.caro.winner = null;
+    state.caro.winLine = null;
+    render();
+  });
+
+  document.querySelectorAll('[data-caro-cell]').forEach((cellBtn) => {
+    cellBtn.addEventListener('click', () => {
+      if (state.caro.winner) return;
+      if (state.caro.mode === 'ai' && state.caro.turn === 'O') return;
+      const [r, c] = cellBtn.dataset.caroCell.split(':').map(Number);
+      if (state.caro.board[r][c] !== null) return;
+
+      const player = state.caro.turn;
+      state.caro.board[r][c] = player;
+      state.caro.history.push({ r, c, player });
+
+      const win = checkWin(state.caro.board, r, c, player);
+      if (win) {
+        state.caro.winner = player;
+        state.caro.winLine = win;
+        state.caro.scores[player]++;
+        render();
+        return;
+      }
+      if (isBoardFull(state.caro.board)) {
+        state.caro.winner = 'DRAW';
+        render();
+        return;
+      }
+
+      state.caro.turn = player === 'X' ? 'O' : 'X';
+      render();
+
+      if (state.caro.mode === 'ai' && state.caro.turn === 'O' && !state.caro.winner) {
+        setTimeout(() => {
+          if (!state.unlocked || !state.isDecoy || state.caro.winner || state.caro.turn !== 'O') return;
+          const aiMove = pickBestAiMove(state.caro.board, 'O', 'X');
+          state.caro.board[aiMove.r][aiMove.c] = 'O';
+          state.caro.history.push({ r: aiMove.r, c: aiMove.c, player: 'O' });
+          const aiWin = checkWin(state.caro.board, aiMove.r, aiMove.c, 'O');
+          if (aiWin) {
+            state.caro.winner = 'O';
+            state.caro.winLine = aiWin;
+            state.caro.scores.O++;
+          } else if (isBoardFull(state.caro.board)) {
+            state.caro.winner = 'DRAW';
+          } else {
+            state.caro.turn = 'X';
+          }
+          render();
+        }, 160);
+      }
+    });
+  });
+}
+
 function render() {
   if (!state.unlocked) {
     renderAuthScreen();
+    return;
+  }
+  if (state.isDecoy) {
+    renderCaroScreen();
     return;
   }
 
@@ -1538,23 +1854,34 @@ function bindEvents() {
     });
   });
 
+  document.querySelectorAll('[data-open-trash]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const tab = btn.dataset.openTrash;
+      state.trashView[tab] = true;
+      state.trashSelectedMedia.clear();
+      render();
+    });
+  });
+
+  document.querySelectorAll('[data-close-trash]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const tab = btn.dataset.closeTrash;
+      state.trashView[tab] = false;
+      state.trashSelectedMedia.clear();
+      render();
+    });
+  });
+
   document.querySelectorAll('[data-batch-del]').forEach((btn) => {
     btn.addEventListener('click', async () => {
       const tab = btn.dataset.batchDel;
       const ids = Array.from(state.selectedIds[tab]);
       if (!ids.length) return;
       try {
-        if (tab === 'media' || tab === 'docs') {
-          for (const id of ids) {
-            await deleteEncryptedFile(id);
-            if (tab === 'media') revokeMediaCacheItem(id);
-          }
-        }
-        state.vault[tab] = state.vault[tab].filter((x) => !state.selectedIds[tab].has(x.id));
-        await persistVault();
+        const count = await moveItemsToTrash(tab, ids);
         state.selectionMode[tab] = false;
         state.selectedIds[tab].clear();
-        showToast(`Đã xóa ${ids.length} mục khỏi Zero.`);
+        showToast(`Đã chuyển ${count} mục vào Thùng rác (tự động dọn sau 7 ngày).`);
         render();
       } catch (err) {
         showErrorDetail('Lỗi xóa hàng loạt', err?.message || String(err));
@@ -1693,8 +2020,8 @@ function bindEvents() {
     btn.addEventListener('click', async () => {
       try {
         state.revealedPasswordIds.delete(btn.dataset.delPw);
-        state.vault.passwords = state.vault.passwords.filter((p) => p.id !== btn.dataset.delPw);
-        await persistVault();
+        await moveItemsToTrash('passwords', [btn.dataset.delPw]);
+        showToast('Đã chuyển vào Thùng rác.');
         render();
       } catch (err) {
         showErrorDetail('Lỗi xóa mật khẩu', err?.message || String(err));
@@ -1710,8 +2037,8 @@ function bindEvents() {
   document.querySelectorAll('[data-del-note]').forEach((btn) => {
     btn.addEventListener('click', async () => {
       try {
-        state.vault.notes = state.vault.notes.filter((n) => n.id !== btn.dataset.delNote);
-        await persistVault();
+        await moveItemsToTrash('notes', [btn.dataset.delNote]);
+        showToast('Đã chuyển vào Thùng rác.');
         render();
       } catch (err) {
         showErrorDetail('Lỗi xóa ghi chú', err?.message || String(err));
@@ -1720,7 +2047,7 @@ function bindEvents() {
   });
 
   // Media & Docs import
-  const importOneEntry = async ({ name, mimeType, size, path, getData }, requestedCategory) => {
+  const importOneEntry = async ({ name, mimeType, size, path, hiddenBackup, getData }, requestedCategory) => {
     const rawInfo = resolveFileInfo({ name, type: mimeType }, requestedCategory);
     const id = crypto.randomUUID();
     let fileSaved = false;
@@ -1738,12 +2065,22 @@ function bindEvents() {
     await saveEncryptedFile(state.key, id, buffer);
     fileSaved = true;
 
+    let backupInfo = null;
+    if (typeof hiddenBackup === 'function') {
+      backupInfo = await hiddenBackup(id);
+    }
+
+    const activeFolder = state.currentFolder[category];
     const entry = {
       id,
       name: finalName,
       mime: finalMime,
       size: buffer.byteLength || size,
-      folderId: state.currentFolder[category] || null,
+      folderId: (activeFolder && activeFolder !== '__trash__') ? activeFolder : null,
+      hiddenFileName: backupInfo?.hiddenFileName || '',
+      originalPath: backupInfo?.originalPath || '',
+      originalName: name || finalName,
+      originalMime: mimeType || finalMime,
       addedAt: new Date().toISOString()
     };
     state.vault[category].push(entry);
@@ -1839,6 +2176,7 @@ function bindEvents() {
       const mediaToDelete = [];
       let lastTargetCategory = requestedCategory;
 
+      const autoDelete = getAutoDeletePref(state.meta);
       for (const f of picked) {
         try {
           const res = await importOneEntry({
@@ -1846,6 +2184,9 @@ function bindEvents() {
             mimeType: f.mimeType,
             size: f.size,
             path: isMediaPick ? null : f.path,
+            hiddenBackup: (isMediaPick && autoDelete)
+              ? (entryId) => backupHiddenOriginal({ id: entryId, uri: f.uri, filePath: f.filePath, name: f.name })
+              : null,
             getData: async () => {
               if (isMediaPick && f.uri) return readNativeMediaBytes(f.uri, f.name, f.mimeType);
               if (f.blob) return { buffer: await f.blob.arrayBuffer() };
@@ -1873,21 +2214,20 @@ function bindEvents() {
       }
 
       let deleteSummary = '';
-      const autoDelete = getAutoDeletePref(state.meta);
       if (isMediaPick && autoDelete && mediaToDelete.length > 0) {
         try {
           const delRes = await deleteOriginalMediaBatch(mediaToDelete);
           const delCount = delRes?.deletedCount || 0;
           const failCount = delRes?.failedCount || 0;
           if (delCount > 0 && failCount === 0) {
-            deleteSummary = `Đã nhập ${successCount} tệp và xóa sạch ${delCount} bản gốc khỏi Bộ sưu tập!`;
+            deleteSummary = `Đã nhập ${successCount} tệp và ẩn ${delCount} bản gốc khỏi Bộ sưu tập!`;
           } else if (delCount > 0 && failCount > 0) {
-            deleteSummary = `Đã nhập ${successCount} tệp; xóa ${delCount} bản gốc, còn ${failCount} tệp chưa xóa được.`;
+            deleteSummary = `Đã nhập ${successCount} tệp; ẩn ${delCount} bản gốc, còn ${failCount} tệp chưa ẩn được.`;
           } else if (failCount > 0) {
-            deleteSummary = `Đã nhập ${successCount} tệp vào Zero (${delRes?.errorReason || 'chưa xóa được bản gốc'}).`;
+            deleteSummary = `Đã nhập ${successCount} tệp vào Zero (${delRes?.errorReason || 'chưa ẩn được bản gốc'}).`;
           }
         } catch (delErr) {
-          deleteSummary = `Đã nhập ${successCount} tệp vào Zero (lỗi xóa bản gốc: ${delErr?.message || String(delErr)}).`;
+          deleteSummary = `Đã nhập ${successCount} tệp vào Zero (lỗi ẩn bản gốc: ${delErr?.message || String(delErr)}).`;
         }
       }
 
@@ -1974,37 +2314,189 @@ function bindEvents() {
     }, { passive: true });
   }
 
-  document.getElementById('lb-export-btn')?.addEventListener('click', async () => {
-    const item = getFilteredMedia()[state.lightbox?.index];
-    if (!item) return;
-    try {
-      showToast('Đang xuất tệp ra Download...', 4000);
-      const buf = await loadDecryptedFile(state.key, item.id);
-      const savedPath = await exportFileToDownloads(item.name, buf, item.mime);
-      showToast(`Đã xuất ra: ${savedPath}`);
-    } catch (err) {
-      showErrorDetail('Lỗi xuất tệp', err?.message || String(err));
-    }
-  });
-
   document.getElementById('lb-delete-btn')?.addEventListener('click', async () => {
     const filtered = getFilteredMedia();
     const idx = state.lightbox?.index;
     const item = filtered[idx];
     if (!item) return;
     try {
-      state.vault.media = state.vault.media.filter((m) => m.id !== item.id);
-      await deleteEncryptedFile(item.id);
-      revokeMediaCacheItem(item.id);
-      await persistVault();
+      await moveItemsToTrash('media', [item.id]);
       const remaining = getFilteredMedia();
       if (remaining.length === 0) state.lightbox = null;
       else state.lightbox = { index: Math.min(idx, remaining.length - 1) };
-      showToast('Đã xóa khỏi Zero.');
+      showToast('Đã chuyển vào Thùng rác.');
       render();
     } catch (err) {
       showErrorDetail('Lỗi xóa tệp', err?.message || String(err));
     }
+  });
+
+  // Media Trash Grid selection & batch actions
+  document.querySelectorAll('.trash-media-cell').forEach((cell) => {
+    const id = cell.dataset.trashMediaId;
+    const toggleTrashMedia = () => {
+      if (state.trashSelectedMedia.has(id)) state.trashSelectedMedia.delete(id);
+      else state.trashSelectedMedia.add(id);
+      render();
+    };
+    attachLongPress(cell, {
+      onLongPress: () => {
+        state.trashSelectedMedia.add(id);
+        render();
+      },
+      onTap: toggleTrashMedia
+    });
+  });
+
+  document.getElementById('trash-media-select-all')?.addEventListener('click', () => {
+    const list = state.vault.trash?.media || [];
+    if (state.trashSelectedMedia.size === list.length) {
+      state.trashSelectedMedia.clear();
+    } else {
+      state.trashSelectedMedia = new Set(list.map((i) => i.id));
+    }
+    render();
+  });
+
+  document.getElementById('trash-media-restore-sel')?.addEventListener('click', async () => {
+    const ids = state.trashSelectedMedia;
+    if (!ids.size) return;
+    const restored = [];
+    const kept = [];
+    for (const item of state.vault.trash?.media || []) {
+      if (ids.has(item.id)) {
+        const { deletedAt, ...clean } = item;
+        restored.push(clean);
+      } else {
+        kept.push(item);
+      }
+    }
+    state.vault.trash.media = kept;
+    state.vault.media.push(...restored);
+    state.trashSelectedMedia.clear();
+    await persistVault();
+    showToast(`Đã khôi phục ${restored.length} mục vào két.`);
+    render();
+  });
+
+  document.getElementById('trash-media-gallery-sel')?.addEventListener('click', async () => {
+    const ids = Array.from(state.trashSelectedMedia);
+    if (!ids.length) return;
+    let count = 0;
+    try {
+      for (const id of ids) {
+        const item = (state.vault.trash?.media || []).find((x) => x.id === id);
+        if (!item) continue;
+        if (item.hiddenFileName) {
+          await restoreOriginalToGallery({
+            hiddenFileName: item.hiddenFileName,
+            originalPath: item.originalPath || '',
+            name: item.originalName || item.name,
+            mimeType: item.originalMime || item.mime
+          });
+        } else {
+          const buf = await loadDecryptedFile(state.key, item.id);
+          await exportFileToDownloads(item.name, buf, item.mime);
+        }
+        await deleteEncryptedFile(item.id);
+        revokeMediaCacheItem(item.id);
+        count++;
+      }
+      state.vault.trash.media = (state.vault.trash?.media || []).filter((x) => !state.trashSelectedMedia.has(x.id));
+      state.trashSelectedMedia.clear();
+      await persistVault();
+      showToast(`Đã xóa ${count} mục khỏi Zero và hiện lại trong Bộ sưu tập!`);
+      render();
+    } catch (err) {
+      showErrorDetail('Lỗi khôi phục về Bộ sưu tập', err?.message || String(err));
+    }
+  });
+
+  document.getElementById('trash-media-purge-sel')?.addEventListener('click', async () => {
+    const ids = Array.from(state.trashSelectedMedia);
+    if (!ids.length) return;
+    for (const id of ids) {
+      const item = (state.vault.trash?.media || []).find((x) => x.id === id);
+      if (!item) continue;
+      await deleteEncryptedFile(item.id);
+      if (item.hiddenFileName) await purgeHiddenOriginal(item.hiddenFileName);
+      revokeMediaCacheItem(item.id);
+    }
+    state.vault.trash.media = (state.vault.trash?.media || []).filter((x) => !state.trashSelectedMedia.has(x.id));
+    state.trashSelectedMedia.clear();
+    await persistVault();
+    showToast(`Đã xóa vĩnh viễn ${ids.length} mục khỏi thiết bị.`);
+    render();
+  });
+
+  // Trash actions (Restore to Vault, Restore to Gallery, Purge permanently)
+  document.querySelectorAll('[data-trash-restore]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const [cat, id] = btn.dataset.trashRestore.split(':');
+      const item = (state.vault.trash?.[cat] || []).find((x) => x.id === id);
+      if (!item) return;
+      const { deletedAt, ...restored } = item;
+      state.vault.trash[cat] = state.vault.trash[cat].filter((x) => x.id !== id);
+      state.vault[cat].push(restored);
+      await persistVault();
+      showToast('Đã khôi phục tệp vào két.');
+      render();
+    });
+  });
+
+  document.querySelectorAll('[data-trash-gallery]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const [cat, id] = btn.dataset.trashGallery.split(':');
+      const item = (state.vault.trash?.[cat] || []).find((x) => x.id === id);
+      if (!item) return;
+      try {
+        if (item.hiddenFileName) {
+          await restoreOriginalToGallery({
+            hiddenFileName: item.hiddenFileName,
+            originalPath: item.originalPath || '',
+            name: item.originalName || item.name,
+            mimeType: item.originalMime || item.mime
+          });
+        } else {
+          const buf = await loadDecryptedFile(state.key, item.id);
+          await exportFileToDownloads(item.name, buf, item.mime);
+        }
+        await deleteEncryptedFile(item.id);
+        state.vault.trash[cat] = state.vault.trash[cat].filter((x) => x.id !== id);
+        await persistVault();
+        showToast('Đã xóa khỏi Zero và hiện lại ảnh trong Bộ sưu tập!');
+        render();
+      } catch (err) {
+        showErrorDetail('Lỗi khôi phục về Bộ sưu tập', err?.message || String(err));
+      }
+    });
+  });
+
+  document.querySelectorAll('[data-trash-purge]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const [cat, id] = btn.dataset.trashPurge.split(':');
+      const item = (state.vault.trash?.[cat] || []).find((x) => x.id === id);
+      if (!item) return;
+      await deleteEncryptedFile(item.id);
+      if (item.hiddenFileName) await purgeHiddenOriginal(item.hiddenFileName);
+      state.vault.trash[cat] = state.vault.trash[cat].filter((x) => x.id !== id);
+      await persistVault();
+      showToast('Đã xóa vĩnh viễn khỏi thiết bị.');
+      render();
+    });
+  });
+
+  document.getElementById('empty-trash-btn')?.addEventListener('click', async (e) => {
+    const cat = e.currentTarget.dataset.emptyTrash;
+    const items = state.vault.trash?.[cat] || [];
+    for (const item of items) {
+      await deleteEncryptedFile(item.id);
+      if (item.hiddenFileName) await purgeHiddenOriginal(item.hiddenFileName);
+    }
+    state.vault.trash[cat] = [];
+    await persistVault();
+    showToast('Đã dọn sạch Thùng rác.');
+    render();
   });
 
   // Export & Delete Docs
@@ -2028,9 +2520,8 @@ function bindEvents() {
     btn.addEventListener('click', async () => {
       try {
         const [cat, id] = btn.dataset.delFile.split(':');
-        state.vault[cat] = state.vault[cat].filter((f) => f.id !== id);
-        await deleteEncryptedFile(id);
-        await persistVault();
+        await moveItemsToTrash(cat, [id]);
+        showToast('Đã chuyển vào Thùng rác.');
         render();
       } catch (err) {
         showErrorDetail('Lỗi xóa tệp', err?.message || String(err));
@@ -2264,34 +2755,64 @@ function bindEvents() {
     }
   });
 
-  // Decoy PIN setup
+  // Multi-Decoy PIN management
   document.getElementById('decoy-pin-form')?.addEventListener('submit', async (e) => {
     e.preventDefault();
     const decoyPin = document.getElementById('decoy-pin-input').value.trim();
-    const errMsg = validateSecret(decoyPin, 'pin');
-    if (errMsg) {
-      showToast(errMsg);
-      return;
-    }
+    if (!decoyPin) return;
     if (decoyPin === state.currentSecret) {
-      showToast('Mã PIN mồi phải khác với mật khẩu / PIN chính.');
+      showToast('Mã mồi phải khác với mật khẩu / PIN chính.');
       return;
     }
     try {
-      const decoySalt = generateSalt();
-      const decoyKek = await deriveKey(decoyPin, decoySalt);
-      const decoyDek = await generateDEK();
-      const wrappedDek = await wrapDEK(decoyKek, decoyDek);
-      await saveDecoyData(decoyDek, emptyVault());
-      state.meta.decoy = {
-        salt: arrayBufferToBase64(decoySalt),
-        wrappedDek
-      };
+      const h = await hashDecoyPin(state.meta.salt, decoyPin);
+      const list = state.meta.decoyHashes || [];
+      if (list.some((d) => d.hash === h)) {
+        showToast('Mã mồi này đã tồn tại.');
+        return;
+      }
+      list.push({ id: crypto.randomUUID(), label: decoyPin, hash: h });
+      state.meta.decoyHashes = list;
       await writeMeta(state.meta);
-      showToast('Đã lưu Mã PIN phụ (Két mồi) thành công!');
-      document.getElementById('decoy-pin-input').value = '';
+      showToast('Đã thêm mã PIN mồi!');
+      render();
     } catch (err) {
-      showErrorDetail('Lỗi thiết lập két mồi', err?.message || String(err));
+      showErrorDetail('Lỗi thêm mã mồi', err?.message || String(err));
+    }
+  });
+
+  document.querySelectorAll('[data-del-decoy]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const id = btn.dataset.delDecoy;
+      state.meta.decoyHashes = (state.meta.decoyHashes || []).filter((d) => d.id !== id);
+      await writeMeta(state.meta);
+      showToast('Đã xóa mã mồi.');
+      render();
+    });
+  });
+
+  document.getElementById('settings-export-vault-btn')?.addEventListener('click', async () => {
+    try {
+      showToast('Đang xuất toàn bộ dữ liệu Zero...', 5000);
+      const path = await exportFullVault(state.vault);
+      showToast(`Đã xuất file dự phòng: ${path}`);
+    } catch (err) {
+      showErrorDetail('Lỗi xuất file (.vault)', err?.message || String(err));
+    }
+  });
+
+  const settingsImportInput = document.getElementById('settings-import-vault-input');
+  settingsImportInput?.addEventListener('click', () => { state.pickingFile = true; });
+  settingsImportInput?.addEventListener('change', async (e) => {
+    state.pickingFile = false;
+    const file = e.target.files[0];
+    if (!file) return;
+    try {
+      const text = await file.text();
+      await importFullVault(text);
+      lockVault('Đã khôi phục file .vault! Vui lòng nhập mật khẩu của bản sao lưu.');
+    } catch (err) {
+      showErrorDetail('Lỗi khôi phục file .vault', err?.message || String(err));
     }
   });
 

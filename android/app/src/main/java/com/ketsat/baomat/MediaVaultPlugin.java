@@ -5,12 +5,14 @@ import android.app.PendingIntent;
 import android.content.ClipData;
 import android.content.ContentResolver;
 import android.content.ContentUris;
+import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.ImageDecoder;
+import android.media.MediaScannerConnection;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Environment;
@@ -32,7 +34,10 @@ import com.getcapacitor.annotation.ActivityCallback;
 import com.getcapacitor.annotation.CapacitorPlugin;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.util.ArrayList;
 import java.util.List;
 import org.json.JSONObject;
@@ -431,5 +436,181 @@ public class MediaVaultPlugin extends Plugin {
                 call.resolve(ret);
             }
         }
+    }
+
+    private File getHiddenOriginalsDir() {
+        File dir = new File(getContext().getFilesDir(), "zero_hidden_originals");
+        if (!dir.exists()) {
+            dir.mkdirs();
+        }
+        File nomedia = new File(dir, ".nomedia");
+        if (!nomedia.exists()) {
+            try {
+                nomedia.createNewFile();
+            } catch (Exception ignored) {}
+        }
+        return dir;
+    }
+
+    @PluginMethod
+    public void backupHiddenOriginal(PluginCall call) {
+        String id = call.getString("id", "");
+        String uriStr = call.getString("uri", "");
+        String filePath = call.getString("filePath", "");
+        String name = call.getString("name", "media");
+
+        if (id.isEmpty()) {
+            call.reject("Thiếu ID bản ghi.");
+            return;
+        }
+
+        String safeName = name.replaceAll("[^a-zA-Z0-9._-]", "_");
+        String hiddenFileName = id + "_" + safeName;
+        File hiddenDir = getHiddenOriginalsDir();
+        File destFile = new File(hiddenDir, hiddenFileName);
+
+        try {
+            InputStream in = null;
+            if (!filePath.isEmpty()) {
+                File src = new File(filePath);
+                if (src.exists() && src.canRead()) {
+                    in = new FileInputStream(src);
+                }
+            }
+            if (in == null && !uriStr.isEmpty()) {
+                in = getContext().getContentResolver().openInputStream(Uri.parse(uriStr));
+            }
+            if (in == null) {
+                call.reject("Không thể đọc tệp gốc để sao lưu ẩn.");
+                return;
+            }
+
+            try (InputStream input = in; OutputStream out = new FileOutputStream(destFile)) {
+                byte[] buf = new byte[32768];
+                int n;
+                while ((n = input.read(buf)) != -1) {
+                    out.write(buf, 0, n);
+                }
+            }
+
+            JSObject ret = new JSObject();
+            ret.put("hiddenFileName", hiddenFileName);
+            ret.put("originalPath", filePath);
+            call.resolve(ret);
+        } catch (Exception e) {
+            call.reject("Lỗi sao lưu tệp ẩn: " + e.getMessage());
+        }
+    }
+
+    @PluginMethod
+    public void restoreOriginalToGallery(PluginCall call) {
+        String hiddenFileName = call.getString("hiddenFileName", "");
+        String originalPath = call.getString("originalPath", "");
+        String name = call.getString("name", "restored_media");
+        String mimeType = call.getString("mimeType", "image/jpeg");
+
+        if (hiddenFileName.isEmpty()) {
+            call.reject("Không có bản sao ẩn để khôi phục.");
+            return;
+        }
+
+        File hiddenFile = new File(getHiddenOriginalsDir(), hiddenFileName);
+        if (!hiddenFile.exists()) {
+            call.reject("Tệp gốc ẩn không còn tồn tại.");
+            return;
+        }
+
+        try {
+            String restoredLocation = "";
+            boolean restoredToFile = false;
+
+            File targetFile = null;
+            if (!originalPath.isEmpty()) {
+                File orig = new File(originalPath);
+                File parent = orig.getParentFile();
+                if (parent != null && (parent.exists() || parent.mkdirs()) && parent.canWrite()) {
+                    targetFile = orig;
+                }
+            }
+            if (targetFile == null) {
+                File fallbackDir = new File(
+                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
+                    "Zero_Restored"
+                );
+                if (!fallbackDir.exists()) fallbackDir.mkdirs();
+                if (fallbackDir.canWrite()) {
+                    targetFile = new File(fallbackDir, name);
+                }
+            }
+
+            if (targetFile != null) {
+                try (InputStream in = new FileInputStream(hiddenFile); OutputStream out = new FileOutputStream(targetFile)) {
+                    byte[] buf = new byte[32768];
+                    int n;
+                    while ((n = in.read(buf)) != -1) {
+                        out.write(buf, 0, n);
+                    }
+                    restoredToFile = true;
+                    restoredLocation = targetFile.getAbsolutePath();
+                    MediaScannerConnection.scanFile(
+                        getContext(),
+                        new String[] { restoredLocation },
+                        new String[] { mimeType },
+                        null
+                    );
+                } catch (Exception ignored) {
+                    restoredToFile = false;
+                }
+            }
+
+            // Fallback via MediaStore insert for Android 10+ Scoped Storage when direct write isn't permitted
+            if (!restoredToFile) {
+                ContentResolver cr = getContext().getContentResolver();
+                ContentValues values = new ContentValues();
+                values.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
+                values.put(MediaStore.MediaColumns.MIME_TYPE, mimeType);
+                values.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/Zero_Restored");
+
+                Uri table = mimeType.startsWith("video/")
+                    ? MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+                    : (mimeType.startsWith("audio/") ? MediaStore.Audio.Media.EXTERNAL_CONTENT_URI : MediaStore.Images.Media.EXTERNAL_CONTENT_URI);
+                Uri inserted = cr.insert(table, values);
+                if (inserted == null) {
+                    call.reject("Không thể ghi tệp khôi phục vào MediaStore.");
+                    return;
+                }
+                try (InputStream in = new FileInputStream(hiddenFile); OutputStream out = cr.openOutputStream(inserted)) {
+                    if (out == null) throw new Exception("Không thể mở luồng ghi MediaStore.");
+                    byte[] buf = new byte[32768];
+                    int n;
+                    while ((n = in.read(buf)) != -1) {
+                        out.write(buf, 0, n);
+                    }
+                }
+                restoredLocation = Environment.DIRECTORY_PICTURES + "/Zero_Restored/" + name;
+            }
+
+            hiddenFile.delete();
+            JSObject ret = new JSObject();
+            ret.put("restored", true);
+            ret.put("path", restoredLocation);
+            call.resolve(ret);
+        } catch (Exception e) {
+            call.reject("Lỗi khôi phục về Bộ sưu tập: " + e.getMessage());
+        }
+    }
+
+    @PluginMethod
+    public void purgeHiddenOriginal(PluginCall call) {
+        String hiddenFileName = call.getString("hiddenFileName", "");
+        if (!hiddenFileName.isEmpty()) {
+            File hiddenFile = new File(getHiddenOriginalsDir(), hiddenFileName);
+            if (hiddenFile.exists()) {
+                hiddenFile.delete();
+            }
+        }
+        JSObject ret = new JSObject();
+        ret.put("purged", true);
+        call.resolve(ret);
     }
 }
