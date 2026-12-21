@@ -56,7 +56,7 @@ jobs:
             "version": "${{ github.run_number }}",
             "url": "https://ngthien52.github.io/Zero/bundle.zip",
             "checksum": "${CHECKSUM}",
-            "apkUrl": "https://github.com/NgThien52/Zero/releases/latest/download/app-debug.apk"
+            "apkUrl": "https://github.com/NgThien52/Zero/releases/latest/download/Zero.apk"
           }
           EOF
 
@@ -66,11 +66,14 @@ jobs:
           github_token: ${{ secrets.GITHUB_TOKEN }}
           publish_dir: ./ota-pages
 
+      - name: Rename APK to Zero.apk
+        run: cp android/app/build/outputs/apk/debug/app-debug.apk Zero.apk
+
       - name: Upload APK to Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: app-debug-apk
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          name: Zero-apk
+          path: Zero.apk
 
       - name: Create or Update GitHub Release
         uses: softprops/action-gh-release@v2
@@ -79,5 +82,5 @@ jobs:
           name: Zero Latest
           make_latest: true
           files: |
-            android/app/build/outputs/apk/debug/app-debug.apk
+            Zero.apk
             ota-pages/bundle.zip

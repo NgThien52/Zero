@@ -19,7 +19,7 @@ android {
     }
     signingConfigs {
         release {
-            storeFile file("release.keystore")
+            storeFile file("zero.keystore")
             storePassword System.getenv("KEYSTORE_PASSWORD") ?: 'zero_keystore_pass'
             keyAlias System.getenv("KEY_ALIAS") ?: 'zero_key'
             keyPassword System.getenv("KEY_PASSWORD") ?: 'zero_keystore_pass'

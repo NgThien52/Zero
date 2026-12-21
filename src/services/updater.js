@@ -2,7 +2,7 @@ import { Capacitor, CapacitorHttp } from '@capacitor/core';
 import { CapacitorUpdater } from '@capgo/capacitor-updater';
 
 const OTA_VERSION_KEY = 'zero_ota_version';
-const DEFAULT_APK_URL = 'https://github.com/NgThien52/Zero/releases/latest/download/app-debug.apk';
+const DEFAULT_APK_URL = 'https://github.com/NgThien52/Zero/releases/latest/download/Zero.apk';
 const VERSION_URL = 'https://ngthien52.github.io/Zero/version.json';
 
 let otaInFlight = false;
