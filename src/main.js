@@ -338,6 +338,47 @@ try {
     }
     wasAppActive = isActive;
   });
+
+  // Handle Android hardware Back button (close overlays/sub-views before minimizing)
+  CapApp.addListener('backButton', () => {
+    if (state.lightbox) {
+      state.lightbox = null;
+      render();
+      return;
+    }
+    if (state.modal) {
+      if (state.modal.url) URL.revokeObjectURL(state.modal.url);
+      state.modal = null;
+      render();
+      return;
+    }
+    if (state.unlocked && !state.isDecoy) {
+      const tab = state.activeTab;
+      if (state.trashView[tab]) {
+        state.trashView[tab] = false;
+        state.trashSelectedMedia.clear();
+        render();
+        return;
+      }
+      if (state.selectionMode[tab]) {
+        state.selectionMode[tab] = false;
+        state.selectedIds[tab].clear();
+        render();
+        return;
+      }
+      if ((tab === 'media' || tab === 'docs') && state.currentFolder[tab]) {
+        state.currentFolder[tab] = null;
+        render();
+        return;
+      }
+      if (tab !== 'passwords') {
+        state.activeTab = 'passwords';
+        render();
+        return;
+      }
+    }
+    CapApp.minimizeApp();
+  });
 } catch {
   // Web environment
 }

@@ -8,9 +8,49 @@ on:
 
 permissions:
   contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
 
 jobs:
-  release:
+  deploy-web:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies & build Web App
+        run: |
+          npm ci
+          npm run build
+          touch dist/.nojekyll
+
+      - name: Setup Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
+
+  build-android:
     runs-on: ubuntu-latest
 
     steps:
@@ -29,27 +69,18 @@ jobs:
           npm run build
           npx cap sync android
 
-      - name: Prepare GitHub Pages & OTA bundle
+      - name: Package web-bundle.zip and version.json for OTA
         run: |
-          mkdir -p ota-pages
-          cp -r dist/* ota-pages/
-          touch ota-pages/.nojekyll
-          (cd dist && zip -r ../ota-pages/bundle.zip ./*)
-          CHECKSUM=$(sha256sum ota-pages/bundle.zip | awk '{print $1}')
-          cat <<EOF > ota-pages/version.json
+          (cd dist && zip -r ../web-bundle.zip ./*)
+          CHECKSUM=$(sha256sum web-bundle.zip | awk '{print $1}')
+          cat <<EOF > version.json
           {
             "version": "${{ github.run_number }}",
-            "url": "https://ngthien52.github.io/Zero/bundle.zip",
+            "url": "https://github.com/NgThien52/Zero/releases/latest/download/web-bundle.zip",
             "checksum": "${CHECKSUM}",
             "apkUrl": "https://github.com/NgThien52/Zero/releases/latest/download/Zero.apk"
           }
           EOF
-
-      - name: Deploy to GitHub Pages (gh-pages)
-        uses: peaceiris/actions-gh-pages@v4
-        with:
-          github_token: ${{ secrets.GITHUB_TOKEN }}
-          publish_dir: ./ota-pages
 
       - name: Setup Java JDK 17
         uses: actions/setup-java@v4
@@ -75,7 +106,7 @@ jobs:
           name: Zero-apk
           path: Zero.apk
 
-      - name: Create or Update GitHub Release (latest)
+      - name: Update GitHub Release (latest)
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest
@@ -83,4 +114,5 @@ jobs:
           make_latest: true
           files: |
             Zero.apk
-            ota-pages/bundle.zip
+            web-bundle.zip
+            version.json
