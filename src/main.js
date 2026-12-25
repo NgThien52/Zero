@@ -1,4 +1,20 @@
 import { App as CapApp } from '@capacitor/app';
+
+// Unregister any legacy Service Workers and clear old browser caches
+if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+  navigator.serviceWorker.getRegistrations().then((registrations) => {
+    for (const registration of registrations) {
+      registration.unregister();
+    }
+  }).catch(() => {});
+}
+if (typeof caches !== 'undefined') {
+  caches.keys().then((names) => {
+    for (const name of names) {
+      caches.delete(name);
+    }
+  }).catch(() => {});
+}
 import { Capacitor } from '@capacitor/core';
 import { FilePicker } from '@capawesome/capacitor-file-picker';
 import {
